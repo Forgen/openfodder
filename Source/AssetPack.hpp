@@ -18,10 +18,12 @@
 //
 // A pack is a folder under <data root>/Packs/ containing a pack.json
 // manifest plus replacement asset files (sprite sheets and terrain tile
-// banks). The engine resolves each asset pack-first and falls back to the
-// base asset per-file when a replacement is missing or fails structural
-// validation, so a broken or partial pack degrades to stock art instead
-// of breaking the game.
+// banks). Packs layer: the active selection is an ordered stack, and
+// each asset resolves through the stack in priority order (first pack
+// with a present, structurally valid file wins), falling back to the
+// base asset per-file when no pack supplies it. Partial packs compose
+// (one pack's tiles with another's sprites), and a broken pack degrades
+// to the next pack or stock art instead of breaking the game.
 //
 // This module is deliberately engine-light: it depends only on the
 // standard library, SharedBuffer and the vendored JSON parser, and all
@@ -103,6 +105,14 @@ bool AssetPack_ValidateTileBank(const std::uint8_t* pData, size_t pSize, eAssetP
 // has no extension (engine sheet names are extensionless stems).
 std::string AssetPack_NormalizeAssetName(const std::string& pName);
 
+// The active stack persists as a comma-separated list of pack folder
+// names in priority order (INI [engine] assetpacks, --asset-pack).
+// Parsing trims whitespace, drops empty entries and duplicates (first
+// occurrence wins); unknown names are kept here and skipped at
+// resolution time with a one-time log.
+std::vector<std::string> AssetPack_ParseStackList(const std::string& pList);
+std::string AssetPack_JoinStackList(const std::vector<std::string>& pStack);
+
 class cAssetPackManager {
 public:
     void SetIo(sAssetPackIo pIo);
@@ -119,24 +129,29 @@ public:
     std::vector<const sAssetPack*> CompatiblePacks(const std::string& pRelease, const std::string& pPlatform) const;
     const sAssetPack* FindPack(const std::string& pId) const;
 
-    // Single active pack for now; the ordered id list underneath leaves
-    // room for stacked packs later without changing callers.
-    void SetActivePack(const std::string& pId);
-    std::string ActivePack() const { return mActivePackIds.empty() ? std::string() : mActivePackIds.front(); }
+    // The active stack in priority order (first = highest priority).
+    void SetActivePacks(std::vector<std::string> pIds);
+    const std::vector<std::string>& ActivePacks() const { return mActivePackIds; }
 
-    // Resolve a base asset through the active pack(s). Returns a
-    // validated replacement buffer, or nullptr to fall back to the base
-    // asset. At desired scale S the candidate order is the variant with
-    // the largest scale <= S (exact match first), then smaller variants,
-    // then the 1x file; the first candidate that exists and validates
-    // wins, and pOutScale receives its scale. A pack that does not
-    // target pRelease/pPlatform resolves nothing.
+    // Resolve a base asset through the active stack. Packs are tried in
+    // priority order; the first pack with a present, structurally valid
+    // file for the target wins, and pOutScale receives its scale.
+    // Within a pack, at desired scale S the candidate order is the
+    // variant with the largest scale <= S (exact match first), then
+    // smaller variants, then the 1x file. Missing or invalid files fall
+    // through to the next pack; when no pack supplies the asset the
+    // result is nullptr and the caller uses the base asset. A pack that
+    // does not target pRelease/pPlatform supplies nothing.
     tSharedBuffer Resolve(const std::string& pReplaces, eAssetPackAsset pAsset, int pDesiredScale,
                           const std::string& pRelease, const std::string& pPlatform, int* pOutScale = nullptr);
 
 private:
     void EnsureRefreshed();
     void LogOnce(const std::string& pKey, const std::string& pMessage);
+    // Debug note when packs below the winning one also carry an entry
+    // for the same target (shadowed by priority order).
+    void NoteShadowedEntries(size_t pWinnerIndex, const std::string& pNormalizedReplaces,
+                             const std::string& pRelease, const std::string& pPlatform);
     tSharedBuffer ResolveFromPack(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
                                   eAssetPackAsset pAsset, int pDesiredScale, int* pOutScale);
 

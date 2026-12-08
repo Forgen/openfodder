@@ -91,26 +91,60 @@ void cOptionsMenu::Open(bool pInMission, std::vector<PlatformChoice> pChoices) {
     BuildPageItems();
 }
 
-void cOptionsMenu::OpenPackPicker(bool pInMission, std::vector<PackChoice> pChoices, const std::string& pActivePackId) {
+void cOptionsMenu::OpenPackPicker(bool pInMission, std::vector<PackChoice> pChoices, const std::vector<std::string>& pActiveStack) {
     mInMission = pInMission;
     mOpenedAt = now_ms_u32();
     mPackPicker = true;
     mPackChoices = std::move(pChoices);
-    mActivePackId = pActivePackId;
-    mSelectedPack = -1;
+    mPackStack = pActiveStack;
+    mPackStackAtOpen = pActiveStack;
     mDone = false;
     mApplied = false;
     mAddGameData = false;
     mCurrentIndex = 0;
     mCount = static_cast<int16_t>(mPackChoices.size());
 
+    // Focus the highest-priority active pack, else the stock row.
     mPackFocus = 0;
-    for (int16 i = 0; i < static_cast<int16>(mPackChoices.size()); ++i) {
-        if (mPackChoices[i].id == mActivePackId) {
-            mPackFocus = i;
-            break;
+    if (!mPackStack.empty()) {
+        for (int16 i = 0; i < static_cast<int16>(mPackChoices.size()); ++i) {
+            if (mPackChoices[i].id == mPackStack.front()) {
+                mPackFocus = i;
+                break;
+            }
         }
     }
+}
+
+int cOptionsMenu::PackPriority(const std::string& pPackId) const {
+    for (size_t i = 0; i < mPackStack.size(); ++i) {
+        if (mPackStack[i] == pPackId)
+            return static_cast<int>(i) + 1;
+    }
+    return 0;
+}
+
+void cOptionsMenu::TogglePack(const std::string& pPackId) {
+    if (pPackId.empty()) {
+        mPackStack.clear();     // "None (stock assets)" clears the stack
+        return;
+    }
+    const auto it = std::find(mPackStack.begin(), mPackStack.end(), pPackId);
+    if (it != mPackStack.end())
+        mPackStack.erase(it);
+    else
+        mPackStack.push_back(pPackId);  // newly enabled packs start at lowest priority
+}
+
+void cOptionsMenu::MovePack(const std::string& pPackId, int pDirection) {
+    const auto it = std::find(mPackStack.begin(), mPackStack.end(), pPackId);
+    if (it == mPackStack.end())
+        return;
+    const auto index = it - mPackStack.begin();
+    const auto target = index + pDirection;
+    if (target < 0 || target >= static_cast<std::ptrdiff_t>(mPackStack.size()))
+        return;
+    std::swap(mPackStack[static_cast<size_t>(index)], mPackStack[static_cast<size_t>(target)]);
 }
 
 bool cOptionsMenu::AllowInput(int16 action, int16 arg) {
@@ -477,11 +511,20 @@ void cOptionsMenu::Draw() {
             if (i >= mCount)
                 break;
             const auto& choice = mPackChoices[i];
-            const auto label = choice.id == mActivePackId ? choice.label + "  CURRENT" : choice.label;
+            // Active packs carry their priority number up front so it
+            // survives label truncation; the stock row is CURRENT when
+            // the stack is empty.
+            std::string label = choice.label;
+            const int priority = PackPriority(choice.id);
+            if (priority > 0)
+                label = std::to_string(priority) + ". " + label;
+            else if (choice.id.empty() && mPackStack.empty())
+                label += "  CURRENT";
             button(trunc_label_px(label, width - 24), panelLeft + 12, panelLeft + width - 12,
                 packRowBaseY + vis * rowH, GUIACT_PACK_PICK, i, i == mPackFocus);
         }
-        drawLabel(mInMission ? "SELECTION RELOADS MAP GRAPHICS" : "SELECTION APPLIES TO NEXT MISSION",
+        drawLabel(mInMission ? "ENTER TOGGLE - ARROWS REORDER - BACK APPLIES + RELOADS"
+                             : "ENTER TOGGLE - ARROWS REORDER - BACK APPLIES",
             panelLeft + 12, panelLeft + width - 12, footerY - 18);
         button("BACK", center - 45, center + 45, footerY, GUIACT_OPT_BACK, 0);
         g_Fodder->Mouse_DrawCursor();
@@ -567,6 +610,10 @@ void cOptionsMenu::OnKey(uint8 key) {
             mPackFocus = (mPackFocus + 1) % count;
         else if (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER)
             OnRowClick(GUIACT_PACK_PICK, mPackFocus);
+        else if (key == SDL_SCANCODE_LEFT)
+            MovePack(mPackChoices[mPackFocus].id, -1);  // raise priority
+        else if (key == SDL_SCANCODE_RIGHT)
+            MovePack(mPackChoices[mPackFocus].id, +1);  // lower priority
         return;
     }
 
@@ -668,8 +715,11 @@ void cOptionsMenu::OnRowClick(int16 action, int16 arg) {
         return;
     }
     if (action == GUIACT_PACK_PICK) {
-        mSelectedPack = arg;
-        mDone = true;
+        // Multi-select: toggling keeps the picker open; BACK applies.
+        if (arg >= 0 && arg < static_cast<int16>(mPackChoices.size())) {
+            mPackFocus = arg;
+            TogglePack(mPackChoices[arg].id);
+        }
         return;
     }
     if (action == GUIACT_OPT_ADD_DATA) {
@@ -741,14 +791,16 @@ bool cFodder::SettingsShortcut_Run(bool pInMission) {
         }
 
         cOptionsMenu picker;
-        picker.OpenPackPicker(pInMission, std::move(choices), mParams->mAssetPack);
+        picker.OpenPackPicker(pInMission, std::move(choices), mParams->mAssetPacks);
         SettingsOverlay_Run(picker, pInMission);
-        const auto* selected = picker.SelectedPack();
-        if (!selected || mExit)
+        if (mExit)
             return true;
 
-        if (selected->id != mParams->mAssetPack)
-            AssetPack_ApplySelection(selected->id);
+        // The stack may hold packs this listing filtered out (enabled
+        // from the main menu for another release); they ride along
+        // untouched and simply have no effect on this release.
+        if (picker.PackStackChanged())
+            AssetPack_ApplySelection(picker.PackStack());
     }
     else {
         if (!mMainMenuActive && previousVersion->isDemo())

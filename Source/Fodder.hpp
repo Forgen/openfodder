@@ -133,8 +133,8 @@ public:
     std::shared_ptr<cWindow>    mWindow;
     std::shared_ptr<cVersions>  mVersions;
 
-    // Selectable override asset packs (#138); inert until a pack is
-    // selected in mParams->mAssetPack.
+    // Selectable override asset packs (#138); inert until packs are
+    // selected in mParams->mAssetPacks.
     cAssetPackManager           mAssetPacks;
 
     sGameData				mGame_Data;
@@ -1338,10 +1338,10 @@ public:
     // "pc-dos"); empty when no version is current.
     std::string     AssetPackTargetRelease() const;
     std::string     AssetPackTargetPlatform() const;
-    // Select a pack by folder id ("" = stock assets): updates the
-    // parameters, persists to the INI, and reloads map graphics when a
-    // phase is in progress.
-    void            AssetPack_ApplySelection(const std::string& pPackId);
+    // Apply an asset-pack stack (folder ids in priority order, empty =
+    // stock assets): updates the parameters, persists to the INI, and
+    // reloads map graphics when a phase is in progress.
+    void            AssetPack_ApplySelection(const std::vector<std::string>& pPackIds);
     bool            Setup_Wizard_Run(bool pHaveAnyVersion);
 
     // Drag-and-drop sink: paths arriving via SDL_EVENT_DROP_FILE land here

@@ -135,6 +135,7 @@ inline void writeLEWord( const void *buffer, uint16 pValue ) {
 #include "Recruits.hpp"
 #include "Versions.hpp"
 #include "ResourceMan.hpp"
+#include "AssetPack.hpp"
 
 #include "Window.hpp"
 #include "Sound.hpp"

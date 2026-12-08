@@ -421,10 +421,35 @@ std::vector<const sAssetPack*> cAssetPackManager::CompatiblePacks(const std::str
     return compatible;
 }
 
-void cAssetPackManager::SetActivePack(const std::string& pId) {
-    mActivePackIds.clear();
-    if (!pId.empty())
-        mActivePackIds.push_back(pId);
+std::vector<std::string> AssetPack_ParseStackList(const std::string& pList) {
+    std::vector<std::string> stack;
+    size_t start = 0;
+    while (start <= pList.size()) {
+        const auto comma = pList.find(',', start);
+        const std::string entry = Trim(pList.substr(start,
+            comma == std::string::npos ? std::string::npos : comma - start));
+        if (!entry.empty() &&
+            std::find(stack.begin(), stack.end(), entry) == stack.end())
+            stack.push_back(entry);
+        if (comma == std::string::npos)
+            break;
+        start = comma + 1;
+    }
+    return stack;
+}
+
+std::string AssetPack_JoinStackList(const std::vector<std::string>& pStack) {
+    std::string joined;
+    for (const auto& id : pStack) {
+        if (!joined.empty())
+            joined += ",";
+        joined += id;
+    }
+    return joined;
+}
+
+void cAssetPackManager::SetActivePacks(std::vector<std::string> pIds) {
+    mActivePackIds = std::move(pIds);
     mLoggedKeys.clear();
 }
 
@@ -438,23 +463,43 @@ tSharedBuffer cAssetPackManager::Resolve(const std::string& pReplaces, eAssetPac
     EnsureRefreshed();
     const std::string normalized = AssetPack_NormalizeAssetName(pReplaces);
 
-    for (const auto& id : mActivePackIds) {
+    for (size_t index = 0; index < mActivePackIds.size(); ++index) {
+        const std::string& id = mActivePackIds[index];
         const sAssetPack* pack = FindPack(id);
         if (!pack) {
             LogOnce("missing-pack:" + id,
-                "Selected asset pack \"" + id + "\" was not found; using stock assets");
+                "Selected asset pack \"" + id + "\" was not found; skipping it");
             continue;
         }
         if (!AssetPack_TargetMatches(pack->mManifest, pRelease, pPlatform)) {
             LogOnce("target:" + id + ":" + pRelease + ":" + pPlatform,
                 "Asset pack \"" + pack->mManifest.mName + "\" does not target " +
-                pRelease + "/" + pPlatform + "; using stock assets");
+                pRelease + "/" + pPlatform + "; skipping it");
             continue;
         }
-        if (auto buffer = ResolveFromPack(*pack, normalized, pAsset, pDesiredScale, pOutScale))
+        if (auto buffer = ResolveFromPack(*pack, normalized, pAsset, pDesiredScale, pOutScale)) {
+            NoteShadowedEntries(index, normalized, pRelease, pPlatform);
             return buffer;
+        }
     }
     return nullptr;
+}
+
+void cAssetPackManager::NoteShadowedEntries(size_t pWinnerIndex, const std::string& pNormalizedReplaces,
+                                            const std::string& pRelease, const std::string& pPlatform) {
+    for (size_t index = pWinnerIndex + 1; index < mActivePackIds.size(); ++index) {
+        const sAssetPack* pack = FindPack(mActivePackIds[index]);
+        if (!pack || !AssetPack_TargetMatches(pack->mManifest, pRelease, pPlatform))
+            continue;
+        for (const auto& entry : pack->mManifest.mContents) {
+            if (entry.mReplaces == pNormalizedReplaces) {
+                LogOnce("shadowed:" + pack->mId + ":" + pNormalizedReplaces,
+                    "Asset pack \"" + pack->mManifest.mName + "\" also replaces " +
+                    pNormalizedReplaces + " but a higher-priority pack supplies it");
+                break;
+            }
+        }
+    }
 }
 
 tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
@@ -469,7 +514,7 @@ tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const 
     if (!content) {
         LogOnce("no-entry:" + pPack.mId + ":" + pNormalizedReplaces,
             "Asset pack \"" + pPack.mManifest.mName + "\" has no replacement for " +
-            pNormalizedReplaces + "; using stock asset");
+            pNormalizedReplaces);
         return nullptr;
     }
 
@@ -478,7 +523,7 @@ tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const 
         LogOnce("kind:" + pPack.mId + ":" + pNormalizedReplaces,
             "Asset pack \"" + pPack.mManifest.mName + "\" lists " + pNormalizedReplaces +
             " as " + content->mKind + " but the engine needs a " +
-            (sheetAsset ? "sprite_sheet" : "tile_bank") + "; using stock asset");
+            (sheetAsset ? "sprite_sheet" : "tile_bank") + "; skipping it");
         return nullptr;
     }
 

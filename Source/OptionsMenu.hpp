@@ -14,7 +14,7 @@ class cOptionsMenu {
 public:
 
     void Open(bool pInMission, std::vector<PlatformChoice> pChoices = {});
-    void OpenPackPicker(bool pInMission, std::vector<PackChoice> pChoices, const std::string& pActivePackId);
+    void OpenPackPicker(bool pInMission, std::vector<PackChoice> pChoices, const std::vector<std::string>& pActiveStack);
 
     // Draw (called from interrupt callback)
     void Draw();
@@ -32,9 +32,10 @@ public:
     }
     bool IsPlatformPicker() const { return !mChoices.empty(); }
 
-    const PackChoice* SelectedPack() const {
-        return mSelectedPack >= 0 ? &mPackChoices[mSelectedPack] : nullptr;
-    }
+    // The edited pack stack (priority order) and whether it differs
+    // from the stack the picker opened with.
+    const std::vector<std::string>& PackStack() const { return mPackStack; }
+    bool PackStackChanged() const { return mPackStack != mPackStackAtOpen; }
     bool IsPackPicker() const { return mPackPicker; }
 
     bool IsDone() const { return mDone; }
@@ -153,8 +154,12 @@ private:
     bool mPackPicker = false;
     std::vector<PackChoice> mPackChoices;
     int16 mPackFocus = 0;
-    int16 mSelectedPack = -1;
-    std::string mActivePackId;
+    std::vector<std::string> mPackStack;
+    std::vector<std::string> mPackStackAtOpen;
+
+    void TogglePack(const std::string& pPackId);
+    void MovePack(const std::string& pPackId, int pDirection);
+    int PackPriority(const std::string& pPackId) const;   // 0 = inactive, else 1-based priority
     const sGameVersion* mOriginalVersion = nullptr;
     const sGameVersion* mOriginalDefault = nullptr;
     sFodderParameters mRuntimeSnapshot;

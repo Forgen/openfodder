@@ -267,6 +267,23 @@ void BuildPacks(const std::vector<std::uint8_t>& pArmy, const std::vector<std::u
         R"([{ "kind": "tile_bank", "replaces": "junarmy.dat", "file": "junarmy.dat" }])"));
     WriteFile(packs + "wrongkind/junarmy.dat", pArmy);
 
+    // Tiles-only pack for layering tests.
+    WriteText(packs + "tilesonly/pack.json", ManifestJson("tilesonly",
+        R"({ "release": "cf1", "platform": "pc-dos" })",
+        R"([{ "kind": "tile_bank", "replaces": "junbase.dat", "file": "junbase.dat" },
+            { "kind": "tile_bank", "replaces": "junsub.dat", "file": "junsub.dat" }])"));
+    WriteFile(packs + "tilesonly/junbase.dat", std::vector<std::uint8_t>(0xFB80, 0x66));
+    WriteFile(packs + "tilesonly/junsub.dat", std::vector<std::uint8_t>(0xF000, 0x77));
+
+    // Second soldier pack with distinguishable (still valid) sheet
+    // bytes, for overlap/priority tests.
+    auto armyAlt = pArmy;
+    armyAlt[100] = static_cast<std::uint8_t>(armyAlt[100] ^ 0xFF);
+    WriteText(packs + "soldier2/pack.json", ManifestJson("soldier2",
+        R"({ "release": "cf1", "platform": "pc-dos" })",
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat" }])"));
+    WriteFile(packs + "soldier2/junarmy.dat", armyAlt);
+
     // Invalid manifest and a non-pack folder.
     WriteText(packs + "badmanifest/pack.json", "{ broken json");
     WriteText(packs + "notapack/readme.txt", "hello");
@@ -276,17 +293,17 @@ void TestDiscoveryAndResolution(const std::vector<std::uint8_t>& pArmy) {
     auto manager = MakeManager({ gRoot + "/" });
     manager.Refresh();
 
-    Check(manager.Packs().size() == 4, "discovery finds 4 valid packs");
+    Check(manager.Packs().size() == 6, "discovery finds 6 valid packs");
     Check(manager.FindPack("badmanifest") == nullptr, "invalid manifest pack ignored");
     Check(manager.FindPack("notapack") == nullptr, "folder without pack.json ignored");
-    Check(manager.CompatiblePacks("cf1", "pc-dos").size() == 3, "cf1 compatible list excludes cf2-only pack");
+    Check(manager.CompatiblePacks("cf1", "pc-dos").size() == 5, "cf1 compatible list excludes cf2-only pack");
     Check(manager.CompatiblePacks("cf2", "pc-dos").size() == 2, "cf2 compatible list has multi + cf2 packs");
 
     int scale = 0;
     Check(manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos") == nullptr,
         "no active pack resolves nothing");
 
-    manager.SetActivePack("full");
+    manager.SetActivePacks({ "full" });
     auto buffer = manager.Resolve("junarmy", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", &scale);
     Check(buffer && *buffer == pArmy && scale == 1, "scale 1 returns real 1x sheet (extensionless query)");
     buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 2, "cf1", "pc-dos", &scale);
@@ -300,7 +317,7 @@ void TestDiscoveryAndResolution(const std::vector<std::uint8_t>& pArmy) {
     Check(manager.Resolve("desarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos") == nullptr,
         "unreplaced sheet falls back (partial coverage)");
 
-    manager.SetActivePack("broken");
+    manager.SetActivePacks({ "broken" });
     buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 4, "cf1", "pc-dos", &scale);
     Check(buffer && scale == 2, "corrupt 4x variant degrades to valid 2x variant");
     Check(manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos") == nullptr,
@@ -312,23 +329,23 @@ void TestDiscoveryAndResolution(const std::vector<std::uint8_t>& pArmy) {
     Check(manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 4, "cf2", "pc-dos") == nullptr,
         "cf1-only pack resolves nothing under cf2");
 
-    manager.SetActivePack("partial");
+    manager.SetActivePacks({ "partial" });
     buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 4, "cf2", "pc-dos", &scale);
     Check(buffer && scale == 1, "1x-only pack serves 1x sheet at scale 4 (block-scale fallback)");
     Check(manager.Resolve("junbase.dat", eAssetPackAsset::BaseTiles, 1, "cf2", "pc-dos") == nullptr,
         "partial pack leaves tiles to stock");
 
-    manager.SetActivePack("wrongkind");
+    manager.SetActivePacks({ "wrongkind" });
     Check(manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos") == nullptr,
         "kind mismatch falls back to stock");
 
-    manager.SetActivePack("does-not-exist");
+    manager.SetActivePacks({ "does-not-exist" });
     Check(manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos") == nullptr,
         "unknown active pack falls back to stock");
 
     // Log-once: repeated resolves of the same rejection log once.
     gLog.clear();
-    manager.SetActivePack("broken");
+    manager.SetActivePacks({ "broken" });
     manager.Resolve("junbase.dat", eAssetPackAsset::BaseTiles, 1, "cf1", "pc-dos");
     manager.Resolve("junbase.dat", eAssetPackAsset::BaseTiles, 1, "cf1", "pc-dos");
     int missingLogs = 0;
@@ -337,6 +354,76 @@ void TestDiscoveryAndResolution(const std::vector<std::uint8_t>& pArmy) {
             ++missingLogs;
     }
     Check(missingLogs == 1, "fallback reason logged once");
+}
+
+void TestLayering(const std::vector<std::uint8_t>& pArmy) {
+    auto manager = MakeManager({ gRoot + "/" });
+    manager.Refresh();
+    int scale = 0;
+
+    // Compose: soldier pack supplies the sheet, tile pack the banks,
+    // everything else stays stock.
+    manager.SetActivePacks({ "soldier2", "tilesonly" });
+    auto buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && buffer->size() == pArmy.size() && (*buffer)[100] != pArmy[100],
+        "layered stack: sheet comes from soldier pack");
+    buffer = manager.Resolve("junbase.dat", eAssetPackAsset::BaseTiles, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && (*buffer)[0] == 0x66, "layered stack: base tiles come from tile pack");
+    buffer = manager.Resolve("junsub.dat", eAssetPackAsset::SubTiles, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && (*buffer)[0] == 0x77, "layered stack: sub tiles come from tile pack");
+    Check(manager.Resolve("juncopt.dat", eAssetPackAsset::CoptSheet, 1, "cf1", "pc-dos") == nullptr,
+        "layered stack: unreplaced copt sheet stays stock");
+
+    // Overlap: higher priority wins; reversing the stack flips it.
+    manager.SetActivePacks({ "soldier2", "full" });
+    buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && (*buffer)[100] != pArmy[100], "overlap: first pack in stack wins");
+    manager.SetActivePacks({ "full", "soldier2" });
+    buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && *buffer == pArmy, "overlap: reversed stack flips the winner");
+
+    // Shadowed entries are noted in the log.
+    gLog.clear();
+    manager.SetActivePacks({ "full", "soldier2" });
+    manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos");
+    bool shadowLogged = false;
+    for (const auto& line : gLog) {
+        if (line.find("higher-priority") != std::string::npos)
+            shadowLogged = true;
+    }
+    Check(shadowLogged, "shadowed lower-pack entry logged");
+
+    // Invalid file in the top pack falls through to the lower pack.
+    manager.SetActivePacks({ "broken", "full" });
+    buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && *buffer == pArmy, "invalid top-pack sheet falls through to lower pack");
+    buffer = manager.Resolve("junbase.dat", eAssetPackAsset::BaseTiles, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && (*buffer)[0] == 0x33, "missing top-pack tile file falls through to lower pack");
+
+    // Invalid in every pack falls to base assets.
+    manager.SetActivePacks({ "broken", "wrongkind" });
+    Check(manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos") == nullptr,
+        "invalid in all packs falls back to stock");
+
+    // Empty stack is stock; unknown names are skipped, not errors.
+    manager.SetActivePacks({});
+    Check(manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos") == nullptr,
+        "empty stack resolves nothing");
+    manager.SetActivePacks({ "no-such-pack", "full" });
+    buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && *buffer == pArmy, "unknown pack name skipped, valid pack still resolves");
+}
+
+void TestStackListRoundTrip() {
+    const auto stack = AssetPack_ParseStackList("junarmy-4x, desert-tiles,,junarmy-4x, ice-tiles ");
+    Check(stack.size() == 3 && stack[0] == "junarmy-4x" && stack[1] == "desert-tiles" && stack[2] == "ice-tiles",
+        "stack list parses with order, trims, dedupes");
+    Check(AssetPack_JoinStackList(stack) == "junarmy-4x,desert-tiles,ice-tiles",
+        "stack list joins in priority order");
+    Check(AssetPack_ParseStackList("").empty(), "empty stack list parses empty");
+    Check(AssetPack_JoinStackList({}).empty(), "empty stack joins empty");
+    const auto roundTrip = AssetPack_ParseStackList(AssetPack_JoinStackList(stack));
+    Check(roundTrip == stack, "stack list round-trips");
 }
 
 void TestMultiRootPriority(const std::vector<std::uint8_t>& pArmy) {
@@ -389,6 +476,8 @@ int main(int argc, char* argv[]) {
     TestTileValidation();
     BuildPacks(army, army4x);
     TestDiscoveryAndResolution(army);
+    TestLayering(army);
+    TestStackListRoundTrip();
     TestMultiRootPriority(army);
 
     std::printf("%d checks, %d failures\n", gChecks, gFailures);

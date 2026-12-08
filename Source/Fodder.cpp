@@ -2586,7 +2586,7 @@ void cFodder::AssetPacks_Init()
     mAssetPacks.SetIo(io);
     mAssetPacks.SetRoots(g_ResourceMan->getValidPaths());
     mAssetPacks.Refresh();
-    mAssetPacks.SetActivePack(mParams->mAssetPack);
+    mAssetPacks.SetActivePacks(mParams->mAssetPacks);
 }
 
 std::string cFodder::AssetPackTargetRelease() const
@@ -2614,18 +2614,18 @@ std::string cFodder::AssetPackTargetPlatform() const
     }
 }
 
-void cFodder::AssetPack_ApplySelection(const std::string& pPackId)
+void cFodder::AssetPack_ApplySelection(const std::vector<std::string>& pPackIds)
 {
     // Both parameter copies, like the F1 platform switch: the options
-    // menu persists mStartParams, so it must not hold a stale pack.
-    mStartParams->mAssetPack = mParams->mAssetPack = pPackId;
+    // menu persists mStartParams, so it must not hold a stale stack.
+    mStartParams->mAssetPacks = mParams->mAssetPacks = pPackIds;
     mParams->SaveIni();
 
     // Roots may have grown since startup (setup wizard); rescan so the
     // selection resolves against the packs currently on disk.
     mAssetPacks.SetRoots(g_ResourceMan->getValidPaths());
     mAssetPacks.Refresh();
-    mAssetPacks.SetActivePack(pPackId);
+    mAssetPacks.SetActivePacks(pPackIds);
 
     if (mPhase_In_Progress)
         ReloadPhaseGraphics();

@@ -182,7 +182,7 @@ std::string sFodderParameters::ToJson() {
 	Save["mRandomMapProfile"] = mRandomMapProfile;
 	Save["mRandomMapProfileName"] = mRandomMapProfileName;
 	Save["mDefaultPlatform"] = mDefaultPlatform;
-	Save["mAssetPack"] = mAssetPack;
+	Save["mAssetPacks"] = mAssetPacks;
 	Save["mCampaignName"] = mCampaignName;
 	Save["mMissionNumber"] = mMissionNumber;
 	Save["mPhaseNumber"] = mPhaseNumber;
@@ -238,8 +238,8 @@ bool sFodderParameters::FromJson(const std::string& pJson) {
 	if (LoadedData.count("mRandomMapProfileName") > 0)
 		mRandomMapProfileName = LoadedData["mRandomMapProfileName"];
 	mDefaultPlatform = LoadedData["mDefaultPlatform"];
-	if (LoadedData.count("mAssetPack") > 0)
-		mAssetPack = LoadedData["mAssetPack"];
+	if (LoadedData.count("mAssetPacks") > 0 && LoadedData["mAssetPacks"].is_array())
+		mAssetPacks = LoadedData["mAssetPacks"].get<std::vector<std::string>>();
 	mCampaignName = LoadedData["mCampaignName"];
 	// Older console replays stored the map platform separately.
 	if (LoadedData.value("mSNESMaps", false))
@@ -373,7 +373,7 @@ void sFodderParameters::PrepareOptions() {
 		("map-png-add-tileids", "Overlay tile IDs on --map-generate-png output", cxxopts::value<bool>()->default_value("false"))
 		("map-png-scale", "Nearest-neighbor output scale for --map-generate-png, 1-4", cxxopts::value<std::uint32_t>()->default_value("1"), "2")
 		("atlas-pack", "Installed data pack folder for random generation or PNG rendering", cxxopts::value<std::string>()->default_value(""), "AmigaAction")
-		("asset-pack", "Override asset pack folder under Packs/ (empty = stock assets)", cxxopts::value<std::string>()->default_value(""), "junarmy-4x")
+		("asset-pack", "Override asset packs under Packs/: comma-separated folder names in priority order (empty = stock assets)", cxxopts::value<std::string>()->default_value(""), "junarmy-4x,desert-tiles")
 		("map-route-oracle", "Run engine walkable/terrain/route oracle queries against a .map and exit", cxxopts::value<std::string>()->default_value(""), "\"queries.json\"")
 		("map-route-oracle-output", "Output path for --map-route-oracle results JSON (defaults to <input>.result.json)", cxxopts::value<std::string>()->default_value(""), "\"queries.result.json\"")
 		("r,random", "Generate and play a random map", cxxopts::value<bool>()->default_value("false"))
@@ -831,7 +831,7 @@ bool sFodderParameters::SaveIni() {
 		ini.set("engine",
 			(mDefaultGame == eGame::CF2) ? "cf2" : "cf1");
 
-		ini.set("asset-pack", mAssetPack);
+		ini.set("assetpacks", AssetPack_JoinStackList(mAssetPacks));
 
 		ini.set("maxsprite", std::to_string(mSpritesMax));
 		ini.set("maxspawn", std::to_string(mSpawnEnemyMax));
@@ -903,10 +903,12 @@ void sFodderParameters::ProcessINI(const cxxopts::ParseResult& options) {
 	mGenesisRom = options.count("genesis-rom") ? options["genesis-rom"].as<std::string>()
 		: ini.get("genesis", "rom", "");
 
-	// Asset-pack selection persists in the INI ([engine] asset-pack);
-	// --asset-pack overrides it for this run.
-	mAssetPack = options.count("asset-pack") ? options["asset-pack"].as<std::string>()
-		: ini.get("engine", "asset-pack", "");
+	// The asset-pack stack persists in the INI ([engine] assetpacks,
+	// comma-separated folder names in priority order); --asset-pack
+	// overrides it for this run.
+	mAssetPacks = AssetPack_ParseStackList(options.count("asset-pack")
+		? options["asset-pack"].as<std::string>()
+		: ini.get("engine", "assetpacks", ""));
 
 	if (!parsed)
 		return;
