@@ -96,6 +96,7 @@ public:
 	eNetworkMapProfile mRandomMapProfile;
 	std::string mRandomMapProfileName;
 	std::string mAtlasPack;
+	std::string mAssetPack;		// Selected override asset pack folder ("" = stock assets)
 
 	std::string mScriptRun;		// Name of a script to run
 

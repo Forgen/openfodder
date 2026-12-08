@@ -2571,6 +2571,64 @@ void cFodder::ReloadPhaseGraphics()
     mSurface->palette_FadeTowardNew();
 }
 
+void cFodder::AssetPacks_Init()
+{
+    sAssetPackIo io;
+    io.mListSubdirectories = [](const std::string& pDir) {
+        return g_ResourceMan->DirectoryListDirs(pDir);
+    };
+    io.mReadFile = [](const std::string& pPath) {
+        return g_ResourceMan->FileRead(pPath);
+    };
+    io.mLog = [](const std::string& pMessage) {
+        g_Debugger->Notice(pMessage);
+    };
+    mAssetPacks.SetIo(io);
+    mAssetPacks.SetRoots(g_ResourceMan->getValidPaths());
+    mAssetPacks.Refresh();
+    mAssetPacks.SetActivePack(mParams->mAssetPack);
+}
+
+std::string cFodder::AssetPackTargetRelease() const
+{
+    if (!mVersionCurrent)
+        return "";
+    return mVersionCurrent->isCannonFodder2() ? "cf2" : "cf1";
+}
+
+std::string cFodder::AssetPackTargetPlatform() const
+{
+    if (!mVersionCurrent)
+        return "";
+
+    // Manifest platform strings; only "pc-dos" packs resolve today
+    // because only the PC loader consults packs, but the mapping keeps
+    // the format open for Amiga/3DO packs later.
+    switch (mVersionCurrent->mPlatform) {
+    case ePlatform::PC:      return "pc-dos";
+    case ePlatform::Amiga:   return "amiga";
+    case ePlatform::ThreeDO: return "3do";
+    case ePlatform::SNES:    return "snes";
+    case ePlatform::Genesis: return "genesis";
+    default:                 return "";
+    }
+}
+
+void cFodder::AssetPack_ApplySelection(const std::string& pPackId)
+{
+    mParams->mAssetPack = pPackId;
+    mParams->SaveIni();
+
+    // Roots may have grown since startup (setup wizard); rescan so the
+    // selection resolves against the packs currently on disk.
+    mAssetPacks.SetRoots(g_ResourceMan->getValidPaths());
+    mAssetPacks.Refresh();
+    mAssetPacks.SetActivePack(pPackId);
+
+    if (mPhase_In_Progress)
+        ReloadPhaseGraphics();
+}
+
 bool cFodder::UseMissionControlMapping() const {
     return mResources && mPhase_In_Progress && !mMainMenuActive && !mConsoleFrontendActive &&
         !mSettingsOverlayActive && !mRecruit_Screen_Active && !mBriefing_Screen_Active &&
@@ -2740,6 +2798,8 @@ void cFodder::Prepare(std::shared_ptr<sFodderParameters> pParams)
 
     g_ResourceMan->refresh();
     g_ResourceMan->FindConsoleVersions(*mStartParams);
+
+    AssetPacks_Init();
 
     // Cold-start data probe: if no game data has been discovered, bring up
     // SDL video early enough to host the asset-free download window that

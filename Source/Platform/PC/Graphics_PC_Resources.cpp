@@ -80,8 +80,24 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
         auto file = cResources::ReadFile(mGame.mVersionCurrent->getDataFilePath(pFilename));
         return file->empty() ? pResources.FindPackFile(pFilename) : file;
     };
-    auto baseTiles = readTiles(pAssets.mBaseFilename);
-    auto subTiles = readTiles(pAssets.mSubFilename);
+
+    // Asset packs (#138) resolve before the base assets; an empty
+    // result falls back per-file to the stock load below, so with no
+    // pack selected this is exactly the original path. Scale stays 1
+    // until the render-scale re-port teaches the draw path hi-res
+    // sheets; the resolution API already carries the desired scale.
+    const std::string packRelease = mGame.AssetPackTargetRelease();
+    const std::string packPlatform = mGame.AssetPackTargetPlatform();
+    const auto packResolve = [&](const std::string& pFilename, eAssetPackAsset pAsset) {
+        return mGame.AssetPacks().Resolve(pFilename, pAsset, 1, packRelease, packPlatform);
+    };
+
+    auto baseTiles = packResolve(pAssets.mBaseFilename, eAssetPackAsset::BaseTiles);
+    if (!baseTiles || baseTiles->empty())
+        baseTiles = readTiles(pAssets.mBaseFilename);
+    auto subTiles = packResolve(pAssets.mSubFilename, eAssetPackAsset::SubTiles);
+    if (!subTiles || subTiles->empty())
+        subTiles = readTiles(pAssets.mSubFilename);
     if (!baseTiles || !subTiles)
         return false;
 
@@ -90,13 +106,19 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
     if (base.size() >= paletteOffset + terrainColors * 3)
         LoadRgbPalette(base.data() + paletteOffset, terrainColors);
 
-	mSpriteSheet_InGame2.mData = pResources.fileGet(EnsureExtension(pAssets.mHelicopterSheet, ".dat"));
+	const std::string helicopterSheet = EnsureExtension(pAssets.mHelicopterSheet, ".dat");
+	auto helicopterData = packResolve(helicopterSheet, eAssetPackAsset::CoptSheet);
+	mSpriteSheet_InGame2.mData = (helicopterData && !helicopterData->empty())
+		? helicopterData : pResources.fileGet(helicopterSheet);
 	mSpriteSheet_InGame2.LoadPalette(0xD360, 0x10, 0x90);
 	mSpriteSheet_InGame2.LoadPalette(0xD2A0, 0x40, 0xB0);
 	mSpriteSheet_InGame2.CopyPalette(&mPalette[0x90], 0x10, 0x90);
 	mSpriteSheet_InGame2.CopyPalette(&mPalette[0xB0], 0x40, 0xB0);
 
-	mSpriteSheet_InGame1.mData = pResources.fileGet(EnsureExtension(pAssets.mArmySheet, ".dat"));
+	const std::string armySheet = EnsureExtension(pAssets.mArmySheet, ".dat");
+	auto armyData = packResolve(armySheet, eAssetPackAsset::ArmySheet);
+	mSpriteSheet_InGame1.mData = (armyData && !armyData->empty())
+		? armyData : pResources.fileGet(armySheet);
 	mSpriteSheet_InGame1.LoadPalette(0xD200, 0x10, 0xA0);
 	mSpriteSheet_InGame1.CopyPalette(&mPalette[0xA0], 0x10, 0xA0);
 	return true;

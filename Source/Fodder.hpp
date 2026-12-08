@@ -29,6 +29,7 @@
 #include "GameData.hpp"
 #include "Network/NetworkTypes.hpp"
 #include "RandomMapOptionsMenu.hpp"
+#include "AssetPack.hpp"
 #ifdef OPENFODDER_ENABLE_NETWORK
 #include "Network/GGPOSession.hpp"
 #endif
@@ -131,6 +132,10 @@ public:
     std::shared_ptr<cResources> mResources;
     std::shared_ptr<cWindow>    mWindow;
     std::shared_ptr<cVersions>  mVersions;
+
+    // Selectable override asset packs (#138); inert until a pack is
+    // selected in mParams->mAssetPack.
+    cAssetPackManager           mAssetPacks;
 
     sGameData				mGame_Data;
     sGameData               mGame_Data_Backup;
@@ -1326,6 +1331,17 @@ public:
     bool            SettingsOverlay_Run(cOptionsMenu& pMenu, bool pInMission);
     void            RefreshOptionsAssets(const sFodderParameters& pBefore, bool pInMission);
     void            ReloadPhaseGraphics();
+
+    void            AssetPacks_Init();
+    cAssetPackManager& AssetPacks() { return mAssetPacks; }
+    // Manifest target strings for the current version ("cf1"/"cf2",
+    // "pc-dos"); empty when no version is current.
+    std::string     AssetPackTargetRelease() const;
+    std::string     AssetPackTargetPlatform() const;
+    // Select a pack by folder id ("" = stock assets): updates the
+    // parameters, persists to the INI, and reloads map graphics when a
+    // phase is in progress.
+    void            AssetPack_ApplySelection(const std::string& pPackId);
     bool            Setup_Wizard_Run(bool pHaveAnyVersion);
 
     // Drag-and-drop sink: paths arriving via SDL_EVENT_DROP_FILE land here
