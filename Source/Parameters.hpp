@@ -212,6 +212,7 @@ public:
 
 		mMissionNumber = 0;
 		mPhaseNumber = 0;
+		mAssetPacks.clear();
 		mMouseAlternative = false;
 		mMouseLocked = false;
 		mMouseSpeed = 1.5f;

@@ -182,7 +182,8 @@ std::string sFodderParameters::ToJson() {
 	Save["mRandomMapProfile"] = mRandomMapProfile;
 	Save["mRandomMapProfileName"] = mRandomMapProfileName;
 	Save["mDefaultPlatform"] = mDefaultPlatform;
-	Save["mAssetPacks"] = mAssetPacks;
+	// mAssetPacks is a user preference persisted in the INI, not
+	// savegame state, so it stays out of this snapshot (like mAtlasPack).
 	Save["mCampaignName"] = mCampaignName;
 	Save["mMissionNumber"] = mMissionNumber;
 	Save["mPhaseNumber"] = mPhaseNumber;
@@ -238,8 +239,6 @@ bool sFodderParameters::FromJson(const std::string& pJson) {
 	if (LoadedData.count("mRandomMapProfileName") > 0)
 		mRandomMapProfileName = LoadedData["mRandomMapProfileName"];
 	mDefaultPlatform = LoadedData["mDefaultPlatform"];
-	if (LoadedData.count("mAssetPacks") > 0 && LoadedData["mAssetPacks"].is_array())
-		mAssetPacks = LoadedData["mAssetPacks"].get<std::vector<std::string>>();
 	mCampaignName = LoadedData["mCampaignName"];
 	// Older console replays stored the map platform separately.
 	if (LoadedData.value("mSNESMaps", false))
