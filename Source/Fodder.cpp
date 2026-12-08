@@ -2629,6 +2629,11 @@ void cFodder::AssetPack_ApplySelection(const std::vector<std::string>& pPackIds)
 
     if (mPhase_In_Progress)
         ReloadPhaseGraphics();
+
+    // Same briefing refresh VersionSwitch performs after a graphics
+    // reload, so objectives redraw over the new art.
+    if (mBriefing_Screen_Active && mVersionCurrent && mVersionCurrent->hasBriefingScreen())
+        Briefing_FadeIn_Objectives(false);
 }
 
 bool cFodder::UseMissionControlMapping() const {
