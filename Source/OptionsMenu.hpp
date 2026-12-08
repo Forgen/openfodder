@@ -5,10 +5,16 @@ struct PlatformChoice {
     std::string label;
 };
 
+struct PackChoice {
+    std::string id;     // pack folder name; "" selects stock assets
+    std::string label;
+};
+
 class cOptionsMenu {
 public:
 
     void Open(bool pInMission, std::vector<PlatformChoice> pChoices = {});
+    void OpenPackPicker(bool pInMission, std::vector<PackChoice> pChoices, const std::string& pActivePackId);
 
     // Draw (called from interrupt callback)
     void Draw();
@@ -25,6 +31,11 @@ public:
         return mSelectedPlatform >= 0 ? &mChoices[mSelectedPlatform] : nullptr;
     }
     bool IsPlatformPicker() const { return !mChoices.empty(); }
+
+    const PackChoice* SelectedPack() const {
+        return mSelectedPack >= 0 ? &mPackChoices[mSelectedPack] : nullptr;
+    }
+    bool IsPackPicker() const { return mPackPicker; }
 
     bool IsDone() const { return mDone; }
     bool WasApplied() const { return mApplied; }
@@ -77,6 +88,7 @@ private:
         GUIACT_OPT_ACTION,
         GUIACT_OPT_ADD_DATA,
         GUIACT_PLATFORM_PICK,
+        GUIACT_PACK_PICK,
     };
 
     enum eOptId : int {
@@ -138,6 +150,11 @@ private:
     std::vector<PlatformChoice> mChoices;
     int16 mPlatformFocus = 0;
     int16 mSelectedPlatform = -1;
+    bool mPackPicker = false;
+    std::vector<PackChoice> mPackChoices;
+    int16 mPackFocus = 0;
+    int16 mSelectedPack = -1;
+    std::string mActivePackId;
     const sGameVersion* mOriginalVersion = nullptr;
     const sGameVersion* mOriginalDefault = nullptr;
     sFodderParameters mRuntimeSnapshot;

@@ -2214,7 +2214,7 @@ void cFodder::keyProcess(uint8 pKeyCode, bool pPressed, bool pFromGamepad)
         return;
     }
 
-    if (pPressed && (pKeyCode == SDL_SCANCODE_F1 || pKeyCode == SDL_SCANCODE_F3))
+    if (pPressed && (pKeyCode == SDL_SCANCODE_F1 || pKeyCode == SDL_SCANCODE_F2 || pKeyCode == SDL_SCANCODE_F3))
     {
         if (pKeyCode == SDL_SCANCODE_F3 && mParams->mDemoRecord && mKeyControlPressed)
         {
@@ -2226,7 +2226,7 @@ void cFodder::keyProcess(uint8 pKeyCode, bool pPressed, bool pFromGamepad)
         else if (!mStartParams->mNetworkEnabled && !mParams->mDemoPlayback && !mParams->mDemoRecord &&
                  !mVersionPlatformSwitchDisabled &&
                  (mMainMenuActive || mConsoleFrontendActive || mRecruit_Screen_Active || mBriefing_Screen_Active ||
-                  (mPhase_In_Progress && (pKeyCode == SDL_SCANCODE_F1 || (mInput_Enabled && !mPhase_Finished)))))
+                  (mPhase_In_Progress && (pKeyCode == SDL_SCANCODE_F1 || pKeyCode == SDL_SCANCODE_F2 || (mInput_Enabled && !mPhase_Finished)))))
         {
             mSettingsShortcut = pKeyCode;
         }

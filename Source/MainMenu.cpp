@@ -153,17 +153,17 @@ void cFodder::MainMenu_Draw() {
         Sidebar_Menu_Print("SYSTEM", 70, 42);
         Sidebar_Menu_Print("MISSION", 228, 42);
         const char* System[][2] = {
-            {"F1", "PLATFORM"}, {"F3", "OPTIONS"}, {"F11", "FULLSCREEN"},
-            {"F12", "MOUSE LOCK"}, {"PLUS", "SIZE UP"}, {"MINUS", "SIZE DOWN"},
-            {"ESC", "BACK ABORT"}
+            {"F1", "PLATFORM"}, {"F2", "ASSET PACK"}, {"F3", "OPTIONS"},
+            {"F11", "FULLSCREEN"}, {"F12", "MOUSE LOCK"}, {"PLUS", "SIZE UP"},
+            {"MINUS", "SIZE DOWN"}, {"ESC", "BACK ABORT"}
         };
         const char* Mission[][2] = {
             {"P", "PAUSE"}, {"M", "MAP"}, {"SPACE", "WEAPON"},
-            {"1 2 3", "SQUAD"}, {"F5", "AUTOSAVE"}, {"F9", "LOAD INVINC"},
-            {"F10", "WIN MISSION"}
+            {"1 2 3", "SQUAD"}, {"F5", "AUTOSAVE"}, {"F8", "BILINEAR"},
+            {"F9", "LOAD INVINC"}, {"F10", "WIN MISSION"}
         };
-        for (int Row = 0; Row < 7; ++Row) {
-            const int Y = 59 + Row * 16;
+        for (int Row = 0; Row < 8; ++Row) {
+            const int Y = 59 + Row * 15;
             String_Print_Small_Left(System[Row][0], 8, Y);
             String_Print_Small_Left(NetworkMenu_FitText(System[Row][1], 108), 48, Y);
             String_Print_Small_Left(Mission[Row][0], 166, Y);

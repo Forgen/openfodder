@@ -351,6 +351,7 @@ void cWindow::EventCheck() {
 
 		case SDL_EVENT_KEY_DOWN:
             if (SysEvent.key.repeat && (SysEvent.key.scancode == SDL_SCANCODE_F1 ||
+                SysEvent.key.scancode == SDL_SCANCODE_F2 ||
                 SysEvent.key.scancode == SDL_SCANCODE_F3))
                 continue;
 			Event.mType = eEvent_KeyDown;

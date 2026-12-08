@@ -91,6 +91,28 @@ void cOptionsMenu::Open(bool pInMission, std::vector<PlatformChoice> pChoices) {
     BuildPageItems();
 }
 
+void cOptionsMenu::OpenPackPicker(bool pInMission, std::vector<PackChoice> pChoices, const std::string& pActivePackId) {
+    mInMission = pInMission;
+    mOpenedAt = now_ms_u32();
+    mPackPicker = true;
+    mPackChoices = std::move(pChoices);
+    mActivePackId = pActivePackId;
+    mSelectedPack = -1;
+    mDone = false;
+    mApplied = false;
+    mAddGameData = false;
+    mCurrentIndex = 0;
+    mCount = static_cast<int16_t>(mPackChoices.size());
+
+    mPackFocus = 0;
+    for (int16 i = 0; i < static_cast<int16>(mPackChoices.size()); ++i) {
+        if (mPackChoices[i].id == mActivePackId) {
+            mPackFocus = i;
+            break;
+        }
+    }
+}
+
 bool cOptionsMenu::AllowInput(int16 action, int16 arg) {
     if (action != GUIACT_OPT_LEFT && action != GUIACT_OPT_RIGHT &&
         action != GUIACT_OPT_ROW_PRIMARY && action != GUIACT_OPT_ACTION)
@@ -388,6 +410,7 @@ void cOptionsMenu::Draw() {
     mCurrentIndex = std::min<int>(mCurrentIndex, std::max(0, mCount - mShownItems));
 
     const bool platformPicker = IsPlatformPicker();
+    const bool packPicker = IsPackPicker();
     const auto drawLabel = [&](const std::string& text, int x1, int x2, int y,
                                 eTextAlign align = eTextAlign::Centre) {
         if (align == eTextAlign::Left) {
@@ -407,9 +430,9 @@ void cOptionsMenu::Draw() {
         } else {
             drawLabel(text, x1, x2, y + 5);
         }
-        if (hover || (platformPicker && selected))
+        if (hover || ((platformPicker || packPicker) && selected))
             g_Fodder->Briefing_DrawBox(x1, y, x2 - x1, 16, 0xF3);
-        if (selected && !platformPicker)
+        if (selected && !platformPicker && !packPicker)
             g_Fodder->Briefing_Draw_Horizontal_Line(x1 + 0x14, x2 + 0x0C, y + 0x20, 0xF3);
         SetupRowHitbox(x1, x2, y, 16);
         g_Fodder->GUI_Button_Setup_New(Gui_OptionsMenu_Click, this, action, arg);
@@ -428,6 +451,38 @@ void cOptionsMenu::Draw() {
             button(label, panelLeft + 12, panelLeft + width - 12, top + 28 + i * rowH,
                 GUIACT_PLATFORM_PICK, i, i == mPlatformFocus);
         }
+        button("BACK", center - 45, center + 45, footerY, GUIACT_OPT_BACK, 0);
+        g_Fodder->Mouse_DrawCursor();
+        return;
+    }
+
+    if (packPicker) {
+        title("ASSET PACK");
+        const int packRowBaseY = top + 28;
+        const int visible = std::max(1, (footerY - 18 - packRowBaseY) / rowH);
+        if (mPackFocus < mCurrentIndex)
+            mCurrentIndex = mPackFocus;
+        if (mPackFocus >= mCurrentIndex + visible)
+            mCurrentIndex = static_cast<int16_t>(mPackFocus - visible + 1);
+        mCurrentIndex = std::min<int>(mCurrentIndex, std::max(0, mCount - visible));
+
+        if (mCount > visible) {
+            if (mCurrentIndex > 0)
+                button("^", panelLeft + 6, panelLeft + 24, top, GUIACT_OPT_UP, 0);
+            if (mCurrentIndex + visible < mCount)
+                button("V", panelLeft + width - 24, panelLeft + width - 6, top, GUIACT_OPT_DOWN, 0);
+        }
+        for (int16 vis = 0; vis < visible; ++vis) {
+            const int16 i = static_cast<int16>(mCurrentIndex + vis);
+            if (i >= mCount)
+                break;
+            const auto& choice = mPackChoices[i];
+            const auto label = choice.id == mActivePackId ? choice.label + "  CURRENT" : choice.label;
+            button(trunc_label_px(label, width - 24), panelLeft + 12, panelLeft + width - 12,
+                packRowBaseY + vis * rowH, GUIACT_PACK_PICK, i, i == mPackFocus);
+        }
+        drawLabel(mInMission ? "SELECTION RELOADS MAP GRAPHICS" : "SELECTION APPLIES TO NEXT MISSION",
+            panelLeft + 12, panelLeft + width - 12, footerY - 18);
         button("BACK", center - 45, center + 45, footerY, GUIACT_OPT_BACK, 0);
         g_Fodder->Mouse_DrawCursor();
         return;
@@ -495,9 +550,23 @@ void cOptionsMenu::Draw() {
 }
 
 void cOptionsMenu::OnKey(uint8 key) {
-    if (key == SDL_SCANCODE_ESCAPE ||
-        key == (IsPlatformPicker() ? SDL_SCANCODE_F1 : SDL_SCANCODE_F3)) {
+    const auto closeKey = IsPlatformPicker() ? SDL_SCANCODE_F1
+        : IsPackPicker() ? SDL_SCANCODE_F2 : SDL_SCANCODE_F3;
+    if (key == SDL_SCANCODE_ESCAPE || key == closeKey) {
         OnBack();
+        return;
+    }
+
+    if (IsPackPicker()) {
+        const int count = static_cast<int>(mPackChoices.size());
+        if (count <= 0)
+            return;
+        if (key == SDL_SCANCODE_UP)
+            mPackFocus = (mPackFocus + count - 1) % count;
+        else if (key == SDL_SCANCODE_DOWN)
+            mPackFocus = (mPackFocus + 1) % count;
+        else if (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER)
+            OnRowClick(GUIACT_PACK_PICK, mPackFocus);
         return;
     }
 
@@ -519,15 +588,23 @@ void cOptionsMenu::OnKey(uint8 key) {
 }
 
 void cOptionsMenu::OnUp() {
+    if (IsPackPicker()) {
+        if (mPackFocus > 0) --mPackFocus;
+        return;
+    }
     if (mCurrentIndex > 0) --mCurrentIndex;
 }
 
 void cOptionsMenu::OnDown() {
+    if (IsPackPicker()) {
+        if (mPackFocus + 1 < mCount) ++mPackFocus;
+        return;
+    }
     if (mCurrentIndex + mShownItems < mCount) ++mCurrentIndex;
 }
 
 void cOptionsMenu::OnBack() {
-    if (!IsPlatformPicker())
+    if (!IsPlatformPicker() && !IsPackPicker())
         RestoreSnapshot();
     mDone = true;
 }
@@ -590,6 +667,11 @@ void cOptionsMenu::OnRowClick(int16 action, int16 arg) {
         mDone = true;
         return;
     }
+    if (action == GUIACT_PACK_PICK) {
+        mSelectedPack = arg;
+        mDone = true;
+        return;
+    }
     if (action == GUIACT_OPT_ADD_DATA) {
         // The outer loop owns the modal transition and retains these options.
         mAddGameData = true;
@@ -625,6 +707,48 @@ bool cFodder::SettingsShortcut_Run(bool pInMission) {
     const auto* previousVersion = mVersionCurrent;
     if (key == SDL_SCANCODE_F3) {
         Options_Menu_Run(pInMission);
+    }
+    else if (key == SDL_SCANCODE_F2) {
+        // Asset-pack picker (#138). Rescan so packs added while the
+        // game runs show up. In the main menu every discovered pack is
+        // listed with its target; with a release running, only packs
+        // compatible with it are offered.
+        mAssetPacks.SetRoots(g_ResourceMan->getValidPaths());
+        mAssetPacks.Refresh();
+
+        std::vector<PackChoice> choices;
+        choices.push_back({ "", "None (stock assets)" });
+        for (const auto& pack : mAssetPacks.Packs()) {
+            if (!mMainMenuActive &&
+                !AssetPack_TargetMatches(pack.mManifest, AssetPackTargetRelease(), AssetPackTargetPlatform()))
+                continue;
+
+            std::string label = pack.mManifest.mName;
+            if (!pack.mManifest.mVersion.empty())
+                label += " " + pack.mManifest.mVersion;
+            if (!pack.mManifest.mDescription.empty())
+                label += " - " + pack.mManifest.mDescription;
+            if (mMainMenuActive) {
+                label += "  [";
+                for (size_t i = 0; i < pack.mManifest.mReleases.size(); ++i) {
+                    if (i)
+                        label += "+";
+                    label += pack.mManifest.mReleases[i];
+                }
+                label += "/" + pack.mManifest.mPlatform + "]";
+            }
+            choices.push_back({ pack.mId, label });
+        }
+
+        cOptionsMenu picker;
+        picker.OpenPackPicker(pInMission, std::move(choices), mParams->mAssetPack);
+        SettingsOverlay_Run(picker, pInMission);
+        const auto* selected = picker.SelectedPack();
+        if (!selected || mExit)
+            return true;
+
+        if (selected->id != mParams->mAssetPack)
+            AssetPack_ApplySelection(selected->id);
     }
     else {
         if (!mMainMenuActive && previousVersion->isDemo())
