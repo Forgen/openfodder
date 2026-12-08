@@ -1,0 +1,527 @@
+/*
+ * Open Fodder
+ * Copyright (C) 2008-2026 Open Fodder
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include "AssetPack.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <utility>
+
+#include "Utils/json.hpp"
+
+using Json = nlohmann::json;
+
+namespace {
+
+// PC sprite-sheet layout. The pixel area ends where the first palette
+// load starts; palette loads are (offset, colour count) pairs at 1x.
+// A scale-S sheet shifts the tail by pixelArea * (S*S - 1).
+struct sSheetLayout {
+    size_t mPixelArea;
+    std::pair<size_t, size_t> mPalettes[2];
+    size_t mPaletteCount;
+};
+
+const sSheetLayout& SheetLayout(eAssetPackAsset pAsset) {
+    static const sSheetLayout army = { 0xD200, { { 0xD200, 0x10 }, { 0, 0 } }, 1 };
+    static const sSheetLayout copt = { 0xD2A0, { { 0xD360, 0x10 }, { 0xD2A0, 0x40 } }, 2 };
+    return pAsset == eAssetPackAsset::CoptSheet ? copt : army;
+}
+
+// PC tile banks hold 20x12 tiles of 16x16 pixels at a 320-byte row
+// stride (see PrepareMapTiles), so the tile area ends at 0xF000. The
+// base bank also carries the 128-colour terrain palette at 0xFA00.
+constexpr size_t kTileAreaBytes = 12 * 16 * 320;    // 12 tile rows * 16 pixel rows * 320-byte stride = 0xF000
+constexpr size_t kTilePaletteOffset = 0xFA00;
+constexpr size_t kTilePaletteBytes = 0x80 * 3;
+
+std::string ToLower(const std::string& pText) {
+    std::string lowered = pText;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lowered;
+}
+
+std::string Trim(const std::string& pText) {
+    const auto first = pText.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+        return "";
+    const auto last = pText.find_last_not_of(" \t\r\n");
+    return pText.substr(first, last - first + 1);
+}
+
+// Pack files are plain filenames inside the pack folder. Anything with
+// a path separator, drive colon or parent reference could escape the
+// folder and is rejected.
+bool IsPlainFilename(const std::string& pName) {
+    if (pName.empty() || pName == "." || pName == "..")
+        return false;
+    return pName.find_first_of("/\\:") == std::string::npos;
+}
+
+bool ReadString(const Json& pObject, const char* pKey, bool pRequired, std::string& pOut, std::string& pError) {
+    const auto it = pObject.find(pKey);
+    if (it == pObject.end()) {
+        if (pRequired)
+            pError = std::string("missing \"") + pKey + "\"";
+        return !pRequired;
+    }
+    if (!it->is_string()) {
+        pError = std::string("\"") + pKey + "\" is not a string";
+        return false;
+    }
+    pOut = it->get<std::string>();
+    return true;
+}
+
+bool ParseContent(const Json& pEntry, sAssetPackContent& pOut, std::string& pError) {
+    if (!pEntry.is_object()) {
+        pError = "contents entry is not an object";
+        return false;
+    }
+    if (!ReadString(pEntry, "kind", true, pOut.mKind, pError))
+        return false;
+    if (pOut.mKind != "sprite_sheet" && pOut.mKind != "tile_bank") {
+        pError = "unknown content kind \"" + pOut.mKind + "\"";
+        return false;
+    }
+
+    std::string replaces;
+    if (!ReadString(pEntry, "replaces", true, replaces, pError))
+        return false;
+    if (!IsPlainFilename(Trim(replaces))) {
+        pError = "\"replaces\" is not a plain filename: \"" + replaces + "\"";
+        return false;
+    }
+    pOut.mReplaces = AssetPack_NormalizeAssetName(replaces);
+
+    if (!ReadString(pEntry, "file", true, pOut.mFile, pError))
+        return false;
+    if (!IsPlainFilename(pOut.mFile)) {
+        pError = "\"file\" is not a plain filename: \"" + pOut.mFile + "\"";
+        return false;
+    }
+
+    const auto variants = pEntry.find("variants");
+    if (variants == pEntry.end())
+        return true;
+    if (!variants->is_array()) {
+        pError = "\"variants\" is not an array";
+        return false;
+    }
+    for (const auto& variant : *variants) {
+        if (!variant.is_object()) {
+            pError = "variant entry is not an object";
+            return false;
+        }
+        sAssetPackVariant parsed;
+        const auto scale = variant.find("scale");
+        if (scale == variant.end() || !scale->is_number_integer()) {
+            pError = "variant \"scale\" missing or not an integer";
+            return false;
+        }
+        parsed.mScale = scale->get<int>();
+        if (parsed.mScale != 2 && parsed.mScale != 4) {
+            pError = "variant scale " + std::to_string(parsed.mScale) + " is not 2 or 4";
+            return false;
+        }
+        if (!ReadString(variant, "file", true, parsed.mFile, pError))
+            return false;
+        if (!IsPlainFilename(parsed.mFile)) {
+            pError = "variant \"file\" is not a plain filename: \"" + parsed.mFile + "\"";
+            return false;
+        }
+        for (const auto& existing : pOut.mVariants) {
+            if (existing.mScale == parsed.mScale) {
+                pError = "duplicate variant scale " + std::to_string(parsed.mScale);
+                return false;
+            }
+        }
+        pOut.mVariants.push_back(std::move(parsed));
+    }
+    return true;
+}
+
+bool ParseTarget(const Json& pRoot, sAssetPackManifest& pOut, std::string& pError) {
+    const auto target = pRoot.find("target");
+    if (target == pRoot.end() || !target->is_object()) {
+        pError = "missing \"target\" object";
+        return false;
+    }
+
+    std::string platform;
+    if (!ReadString(*target, "platform", true, platform, pError))
+        return false;
+    pOut.mPlatform = ToLower(Trim(platform));
+    if (pOut.mPlatform.empty()) {
+        pError = "\"platform\" is empty";
+        return false;
+    }
+
+    std::vector<std::string> releases;
+    const auto releasesIt = target->find("releases");
+    if (releasesIt != target->end()) {
+        if (!releasesIt->is_array()) {
+            pError = "\"releases\" is not an array";
+            return false;
+        }
+        for (const auto& release : *releasesIt) {
+            if (!release.is_string()) {
+                pError = "\"releases\" entry is not a string";
+                return false;
+            }
+            releases.push_back(release.get<std::string>());
+        }
+    } else {
+        std::string release;
+        if (!ReadString(*target, "release", true, release, pError))
+            return false;
+        releases.push_back(release);
+    }
+
+    for (const auto& release : releases) {
+        const std::string normalized = ToLower(Trim(release));
+        if (normalized != "cf1" && normalized != "cf2") {
+            pError = "unknown target release \"" + release + "\"";
+            return false;
+        }
+        if (std::find(pOut.mReleases.begin(), pOut.mReleases.end(), normalized) == pOut.mReleases.end())
+            pOut.mReleases.push_back(normalized);
+    }
+    if (pOut.mReleases.empty()) {
+        pError = "\"releases\" is empty";
+        return false;
+    }
+    return true;
+}
+
+bool IsSheetAsset(eAssetPackAsset pAsset) {
+    return pAsset == eAssetPackAsset::ArmySheet || pAsset == eAssetPackAsset::CoptSheet;
+}
+
+} // namespace
+
+std::string AssetPack_NormalizeAssetName(const std::string& pName) {
+    std::string name = Trim(pName);
+    const auto separator = name.find_last_of("/\\");
+    if (separator != std::string::npos)
+        name = name.substr(separator + 1);
+    name = ToLower(Trim(name));
+    if (!name.empty() && name.find('.') == std::string::npos)
+        name += ".dat";
+    return name;
+}
+
+bool AssetPack_ParseManifest(const std::string& pJsonText, sAssetPackManifest& pOut, std::string& pError) {
+    pOut = sAssetPackManifest();
+    pError.clear();
+
+    Json root;
+    try {
+        root = Json::parse(pJsonText);
+    } catch (const std::exception& Exception) {
+        pError = std::string("JSON parse error: ") + Exception.what();
+        return false;
+    }
+
+    if (!root.is_object()) {
+        pError = "manifest root is not an object";
+        return false;
+    }
+
+    const auto format = root.find("pack_format");
+    if (format == root.end() || !format->is_number_integer()) {
+        pError = "\"pack_format\" missing or not an integer";
+        return false;
+    }
+    pOut.mPackFormat = format->get<int>();
+    if (pOut.mPackFormat != 1) {
+        pError = "unsupported pack_format " + std::to_string(pOut.mPackFormat);
+        return false;
+    }
+
+    if (!ReadString(root, "name", true, pOut.mName, pError))
+        return false;
+    if (Trim(pOut.mName).empty()) {
+        pError = "\"name\" is empty";
+        return false;
+    }
+    if (!ReadString(root, "version", false, pOut.mVersion, pError))
+        return false;
+    if (!ReadString(root, "description", false, pOut.mDescription, pError))
+        return false;
+
+    if (!ParseTarget(root, pOut, pError))
+        return false;
+
+    const auto contents = root.find("contents");
+    if (contents == root.end() || !contents->is_array()) {
+        pError = "missing \"contents\" array";
+        return false;
+    }
+    for (const auto& entry : *contents) {
+        sAssetPackContent parsed;
+        if (!ParseContent(entry, parsed, pError))
+            return false;
+        for (const auto& existing : pOut.mContents) {
+            if (existing.mReplaces == parsed.mReplaces) {
+                pError = "duplicate \"replaces\" entry for \"" + parsed.mReplaces + "\"";
+                return false;
+            }
+        }
+        pOut.mContents.push_back(std::move(parsed));
+    }
+    return true;
+}
+
+bool AssetPack_TargetMatches(const sAssetPackManifest& pManifest, const std::string& pRelease, const std::string& pPlatform) {
+    if (pRelease.empty() || pPlatform.empty())
+        return false;
+    if (pManifest.mPlatform != ToLower(pPlatform))
+        return false;
+    const std::string release = ToLower(pRelease);
+    return std::find(pManifest.mReleases.begin(), pManifest.mReleases.end(), release) != pManifest.mReleases.end();
+}
+
+bool AssetPack_ValidateSheet(const std::uint8_t* pData, size_t pSize, eAssetPackAsset pAsset, int pScale, std::string* pReason) {
+    const auto fail = [&](const std::string& pMessage) {
+        if (pReason)
+            *pReason = pMessage;
+        return false;
+    };
+
+    if (pScale != 1 && pScale != 2 && pScale != 4)
+        return fail("unsupported sheet scale " + std::to_string(pScale));
+    if (!pData || pSize == 0)
+        return fail("empty sheet file");
+
+    const sSheetLayout& layout = SheetLayout(pAsset);
+    const size_t scaleSquared = static_cast<size_t>(pScale) * static_cast<size_t>(pScale);
+    const size_t pixelArea = layout.mPixelArea * scaleSquared;
+
+    // Size bands for scales 1/2/4 never overlap: the tail after the
+    // pixel area is smaller than one 1x pixel area.
+    if (!(pSize > pixelArea && pSize < pixelArea + layout.mPixelArea))
+        return fail("sheet size " + std::to_string(pSize) + " does not fit scale " + std::to_string(pScale));
+
+    const size_t shift = layout.mPixelArea * (scaleSquared - 1);
+    for (size_t i = 0; i < layout.mPaletteCount; ++i) {
+        const size_t start = layout.mPalettes[i].first + shift;
+        const size_t bytes = layout.mPalettes[i].second * 3;
+        if (start + bytes > pSize)
+            return fail("sheet palette extends past end of file");
+        for (size_t b = 0; b < bytes; ++b) {
+            if (pData[start + b] > 0x3F)
+                return fail("sheet palette byte exceeds 6-bit range");
+        }
+    }
+    return true;
+}
+
+bool AssetPack_ValidateTileBank(const std::uint8_t* pData, size_t pSize, eAssetPackAsset pAsset, std::string* pReason) {
+    const auto fail = [&](const std::string& pMessage) {
+        if (pReason)
+            *pReason = pMessage;
+        return false;
+    };
+
+    if (!pData || pSize == 0)
+        return fail("empty tile bank file");
+
+    // Reject only what would break loading: a short base bank loses the
+    // terrain palette, a short sub bank leaves tiles blank.
+    if (pAsset == eAssetPackAsset::BaseTiles) {
+        if (pSize < kTilePaletteOffset + kTilePaletteBytes)
+            return fail("base tile bank too small for tile area + terrain palette");
+    } else {
+        if (pSize < kTileAreaBytes)
+            return fail("sub tile bank too small for tile area");
+    }
+    return true;
+}
+
+void cAssetPackManager::SetIo(sAssetPackIo pIo) {
+    mIo = std::move(pIo);
+}
+
+void cAssetPackManager::SetRoots(std::vector<std::string> pRoots) {
+    mRoots = std::move(pRoots);
+    mRefreshed = false;
+}
+
+void cAssetPackManager::EnsureRefreshed() {
+    if (!mRefreshed)
+        Refresh();
+}
+
+void cAssetPackManager::LogOnce(const std::string& pKey, const std::string& pMessage) {
+    if (!mIo.mLog)
+        return;
+    if (mLoggedKeys.insert(pKey).second)
+        mIo.mLog(pMessage);
+}
+
+void cAssetPackManager::Refresh() {
+    mRefreshed = true;
+    mPacks.clear();
+    mLoggedKeys.clear();
+
+    if (!mIo.mListSubdirectories || !mIo.mReadFile)
+        return;
+
+    for (const auto& root : mRoots) {
+        const std::string packsDir = root + "Packs/";
+        for (const auto& folder : mIo.mListSubdirectories(packsDir)) {
+            if (folder.empty() || folder == "." || folder == "..")
+                continue;
+            if (FindPack(folder))
+                continue;   // an earlier root already provided this pack
+
+            const std::string packFolder = packsDir + folder + "/";
+            const auto manifestBuffer = mIo.mReadFile(packFolder + "pack.json");
+            if (!manifestBuffer || manifestBuffer->empty())
+                continue;   // not a pack folder
+
+            sAssetPack pack;
+            pack.mId = folder;
+            pack.mFolder = packFolder;
+            std::string error;
+            const std::string manifestText(manifestBuffer->begin(), manifestBuffer->end());
+            if (!AssetPack_ParseManifest(manifestText, pack.mManifest, error)) {
+                LogOnce("manifest:" + folder,
+                    "Asset pack \"" + folder + "\" ignored: " + error);
+                continue;
+            }
+            mPacks.push_back(std::move(pack));
+        }
+    }
+
+    std::sort(mPacks.begin(), mPacks.end(), [](const sAssetPack& a, const sAssetPack& b) {
+        return ToLower(a.mId) < ToLower(b.mId);
+    });
+}
+
+const sAssetPack* cAssetPackManager::FindPack(const std::string& pId) const {
+    for (const auto& pack : mPacks) {
+        if (pack.mId == pId)
+            return &pack;
+    }
+    return nullptr;
+}
+
+std::vector<const sAssetPack*> cAssetPackManager::CompatiblePacks(const std::string& pRelease, const std::string& pPlatform) const {
+    std::vector<const sAssetPack*> compatible;
+    for (const auto& pack : mPacks) {
+        if (AssetPack_TargetMatches(pack.mManifest, pRelease, pPlatform))
+            compatible.push_back(&pack);
+    }
+    return compatible;
+}
+
+void cAssetPackManager::SetActivePack(const std::string& pId) {
+    mActivePackIds.clear();
+    if (!pId.empty())
+        mActivePackIds.push_back(pId);
+    mLoggedKeys.clear();
+}
+
+tSharedBuffer cAssetPackManager::Resolve(const std::string& pReplaces, eAssetPackAsset pAsset, int pDesiredScale,
+                                         const std::string& pRelease, const std::string& pPlatform, int* pOutScale) {
+    if (pOutScale)
+        *pOutScale = 1;
+    if (mActivePackIds.empty())
+        return nullptr;
+
+    EnsureRefreshed();
+    const std::string normalized = AssetPack_NormalizeAssetName(pReplaces);
+
+    for (const auto& id : mActivePackIds) {
+        const sAssetPack* pack = FindPack(id);
+        if (!pack) {
+            LogOnce("missing-pack:" + id,
+                "Selected asset pack \"" + id + "\" was not found; using stock assets");
+            continue;
+        }
+        if (!AssetPack_TargetMatches(pack->mManifest, pRelease, pPlatform)) {
+            LogOnce("target:" + id + ":" + pRelease + ":" + pPlatform,
+                "Asset pack \"" + pack->mManifest.mName + "\" does not target " +
+                pRelease + "/" + pPlatform + "; using stock assets");
+            continue;
+        }
+        if (auto buffer = ResolveFromPack(*pack, normalized, pAsset, pDesiredScale, pOutScale))
+            return buffer;
+    }
+    return nullptr;
+}
+
+tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
+                                                 eAssetPackAsset pAsset, int pDesiredScale, int* pOutScale) {
+    const sAssetPackContent* content = nullptr;
+    for (const auto& entry : pPack.mManifest.mContents) {
+        if (entry.mReplaces == pNormalizedReplaces) {
+            content = &entry;
+            break;
+        }
+    }
+    if (!content) {
+        LogOnce("no-entry:" + pPack.mId + ":" + pNormalizedReplaces,
+            "Asset pack \"" + pPack.mManifest.mName + "\" has no replacement for " +
+            pNormalizedReplaces + "; using stock asset");
+        return nullptr;
+    }
+
+    const bool sheetAsset = IsSheetAsset(pAsset);
+    if ((content->mKind == "sprite_sheet") != sheetAsset) {
+        LogOnce("kind:" + pPack.mId + ":" + pNormalizedReplaces,
+            "Asset pack \"" + pPack.mManifest.mName + "\" lists " + pNormalizedReplaces +
+            " as " + content->mKind + " but the engine needs a " +
+            (sheetAsset ? "sprite_sheet" : "tile_bank") + "; using stock asset");
+        return nullptr;
+    }
+
+    // Candidates in preference order: largest variant scale <= desired,
+    // then smaller variants, then the 1x file. The first candidate that
+    // exists and validates wins; if none does, the base asset is used.
+    std::vector<sAssetPackVariant> candidates;
+    for (const auto& variant : content->mVariants) {
+        if (variant.mScale <= pDesiredScale)
+            candidates.push_back(variant);
+    }
+    std::sort(candidates.begin(), candidates.end(),
+        [](const sAssetPackVariant& a, const sAssetPackVariant& b) { return a.mScale > b.mScale; });
+    candidates.push_back({ 1, content->mFile });
+
+    for (const auto& candidate : candidates) {
+        const std::string path = pPack.mFolder + candidate.mFile;
+        const auto buffer = mIo.mReadFile ? mIo.mReadFile(path) : nullptr;
+        const std::string keyBase = pPack.mId + ":" + pNormalizedReplaces + ":" + candidate.mFile;
+        if (!buffer || buffer->empty()) {
+            LogOnce("missing:" + keyBase,
+                "Asset pack \"" + pPack.mManifest.mName + "\" file " + candidate.mFile +
+                " is missing or unreadable");
+            continue;
+        }
+
+        std::string reason;
+        const bool valid = sheetAsset
+            ? AssetPack_ValidateSheet(buffer->data(), buffer->size(), pAsset, candidate.mScale, &reason)
+            : AssetPack_ValidateTileBank(buffer->data(), buffer->size(), pAsset, &reason);
+        if (!valid) {
+            LogOnce("invalid:" + keyBase,
+                "Asset pack \"" + pPack.mManifest.mName + "\" file " + candidate.mFile +
+                " rejected: " + reason);
+            continue;
+        }
+
+        LogOnce("applied:" + keyBase,
+            "Asset pack \"" + pPack.mManifest.mName + "\" provides " + pNormalizedReplaces +
+            " from " + candidate.mFile + " (scale " + std::to_string(candidate.mScale) + ")");
+        if (pOutScale)
+            *pOutScale = candidate.mScale;
+        return buffer;
+    }
+    return nullptr;
+}
