@@ -2616,7 +2616,9 @@ std::string cFodder::AssetPackTargetPlatform() const
 
 void cFodder::AssetPack_ApplySelection(const std::string& pPackId)
 {
-    mParams->mAssetPack = pPackId;
+    // Both parameter copies, like the F1 platform switch: the options
+    // menu persists mStartParams, so it must not hold a stale pack.
+    mStartParams->mAssetPack = mParams->mAssetPack = pPackId;
     mParams->SaveIni();
 
     // Roots may have grown since startup (setup wizard); rescan so the
