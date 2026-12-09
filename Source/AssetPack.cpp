@@ -512,9 +512,9 @@ tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const 
         }
     }
     if (!content) {
-        LogOnce("no-entry:" + pPack.mId + ":" + pNormalizedReplaces,
-            "Asset pack \"" + pPack.mManifest.mName + "\" has no replacement for " +
-            pNormalizedReplaces);
+        // Partial packs are the normal case (e.g. a soldier pack with no
+        // tile banks): not listing a target is not a problem, so stay
+        // silent and let resolution fall through to the next pack/base.
         return nullptr;
     }
 
