@@ -414,6 +414,186 @@ void TestLayering(const std::vector<std::uint8_t>& pArmy) {
     Check(buffer && *buffer == pArmy, "unknown pack name skipped, valid pack still resolves");
 }
 
+// A palette colour list of pCount entries; entry 0 is pFirst, the
+// rest are a grey ramp so packs are distinguishable by colour 0.
+std::string PaletteListJson(int pCount, const char* pFirst) {
+    std::string json = "[";
+    for (int i = 0; i < pCount; ++i) {
+        if (i > 0)
+            json += ", ";
+        if (i == 0) {
+            json += "\"";
+            json += pFirst;
+            json += "\"";
+        } else {
+            char colour[32];
+            std::snprintf(colour, sizeof(colour), "\"#%02X%02X%02X\"", i * 4, i * 4, i * 4);
+            json += colour;
+        }
+    }
+    json += "]";
+    return json;
+}
+
+std::string PaletteEntryJson(const std::string& pPalettes, bool pWithFile) {
+    return "[{ \"kind\": \"sprite_sheet\", \"replaces\": \"junarmy.dat\"" +
+        std::string(pWithFile ? ", \"file\": \"junarmy.dat\"" : "") +
+        ", \"palettes\": " + pPalettes + " }]";
+}
+
+void TestPaletteParsing() {
+    sAssetPackManifest manifest;
+    std::string error;
+    const std::string target = R"({ "releases": ["cf1", "cf2"], "platform": "pc-dos" })";
+
+    Check(AssetPack_ParseManifest(ManifestJson("pal", target,
+        PaletteEntryJson("{ \"160\": " + PaletteListJson(16, "#FF8040") + " }", true)), manifest, error),
+        "army bank 160 palette parses");
+    Check(manifest.mContents.size() == 1 && manifest.mContents[0].mPalettes.count(160) == 1 &&
+        manifest.mContents[0].mPalettes.at(160).size() == 16, "palette bank recorded with 16 colours");
+    const auto& first = manifest.mContents[0].mPalettes.at(160)[0];
+    Check(first.mRed == 63 && first.mGreen == 32 && first.mBlue == 16,
+        "hex colour converted to 6-bit (#FF8040 -> 63,32,16)");
+
+    Check(AssetPack_ParseManifest(ManifestJson("pal", target,
+        PaletteEntryJson("{ \"176\": " + PaletteListJson(64, "#0000FF") + " }", true)), manifest, error),
+        "copt bank 176 palette (64 colours) parses");
+    Check(AssetPack_ParseManifest(ManifestJson("pal", target,
+        PaletteEntryJson("{ \"144\": " + PaletteListJson(16, "#00FF00") + " }", false)), manifest, error),
+        "palette-only entry (no file) parses");
+    Check(manifest.mContents[0].mFile.empty(), "palette-only entry has no file");
+
+    Check(!AssetPack_ParseManifest(ManifestJson("pal", target,
+        PaletteEntryJson("{ \"160\": " + PaletteListJson(15, "#FF0000") + " }", true)), manifest, error),
+        "wrong colour count rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("pal", target,
+        PaletteEntryJson("{ \"176\": " + PaletteListJson(16, "#FF0000") + " }", true)), manifest, error),
+        "64-colour bank with 16 colours rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("pal", target,
+        PaletteEntryJson("{ \"160\": " + PaletteListJson(16, "#GGGGGG") + " }", true)), manifest, error),
+        "non-hex colour rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("pal", target,
+        PaletteEntryJson("{ \"160\": " + PaletteListJson(16, "FF0000") + " }", true)), manifest, error),
+        "colour without # rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("pal", target,
+        PaletteEntryJson("{ \"200\": " + PaletteListJson(16, "#FF0000") + " }", true)), manifest, error),
+        "unknown palette bank rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("pal", target,
+        PaletteEntryJson("{ \"abc\": " + PaletteListJson(16, "#FF0000") + " }", true)), manifest, error),
+        "non-numeric palette bank key rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("pal", target,
+        "[{ \"kind\": \"sprite_sheet\", \"replaces\": \"junarmy.dat\" }]"), manifest, error),
+        "entry with neither file nor palettes rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("pal", target,
+        "[{ \"kind\": \"tile_bank\", \"replaces\": \"junbase.dat\", \"file\": \"junbase.dat\", \"palettes\": { \"160\": " +
+        PaletteListJson(16, "#FF0000") + " } }]"), manifest, error),
+        "palettes on a tile_bank entry rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("pal", target,
+        "[{ \"kind\": \"sprite_sheet\", \"replaces\": \"junarmy.dat\", \"variants\": [ { \"scale\": 2, \"file\": \"junarmy_highres_2x.dat\" } ], \"palettes\": { \"160\": " +
+        PaletteListJson(16, "#FF0000") + " } }]"), manifest, error),
+        "variants on a palette-only entry rejected");
+
+    Check(AssetPack_PaletteBankColourCount(eAssetPackAsset::ArmySheet, 160) == 16, "army bank 160 has 16 colours");
+    Check(AssetPack_PaletteBankColourCount(eAssetPackAsset::CoptSheet, 144) == 16, "copt bank 144 has 16 colours");
+    Check(AssetPack_PaletteBankColourCount(eAssetPackAsset::CoptSheet, 176) == 64, "copt bank 176 has 64 colours");
+    Check(AssetPack_PaletteBankColourCount(eAssetPackAsset::ArmySheet, 176) == 0, "bank 176 is not an army bank");
+    Check(AssetPack_PaletteBankColourCount(eAssetPackAsset::BaseTiles, 160) == 0, "tile banks have no palette banks");
+}
+
+void TestPaletteResolution(const std::vector<std::uint8_t>& pArmy) {
+    const std::string root = gRoot + "-palette";
+    const std::string packs = root + "/Packs/";
+    const std::string target = R"({ "releases": ["cf1", "cf2"], "platform": "pc-dos" })";
+
+    // Top pack: palette-only, army bank 160 (red first) + copt 176.
+    WriteText(packs + "paltop/pack.json", ManifestJson("paltop", target,
+        "[{ \"kind\": \"sprite_sheet\", \"replaces\": \"junarmy.dat\", \"palettes\": { \"160\": " +
+        PaletteListJson(16, "#FF0000") + " } },"
+        " { \"kind\": \"sprite_sheet\", \"replaces\": \"juncopt.dat\", \"palettes\": { \"176\": " +
+        PaletteListJson(64, "#0000FF") + " } }]"));
+    // Low pack: sheet file + army bank 160 (green first) + copt 144.
+    WriteText(packs + "pallow/pack.json", ManifestJson("pallow", target,
+        "[{ \"kind\": \"sprite_sheet\", \"replaces\": \"junarmy.dat\", \"file\": \"junarmy.dat\", \"palettes\": { \"160\": " +
+        PaletteListJson(16, "#00FF00") + " } },"
+        " { \"kind\": \"sprite_sheet\", \"replaces\": \"juncopt.dat\", \"palettes\": { \"144\": " +
+        PaletteListJson(16, "#FFFF00") + " } }]"));
+    WriteFile(packs + "pallow/junarmy.dat", pArmy);
+    // Sheet-only pack: no palettes anywhere.
+    WriteText(packs + "sheetonly/pack.json", ManifestJson("sheetonly", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat" }])"));
+    WriteFile(packs + "sheetonly/junarmy.dat", pArmy);
+
+    auto manager = MakeManager({ root + "/" });
+    manager.Refresh();
+    Check(manager.Packs().size() == 3, "palette test packs discovered");
+
+    sAssetPackPaletteColor colours[64];
+    size_t count = 0;
+
+    manager.SetActivePacks({ "paltop", "pallow" });
+    Check(manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "pc-dos", colours, count) &&
+        count == 16 && colours[0].mRed == 63 && colours[0].mGreen == 0,
+        "stack priority: top pack supplies army bank 160");
+    Check(manager.ResolvePalette("juncopt.dat", eAssetPackAsset::CoptSheet, 176, "cf1", "pc-dos", colours, count) &&
+        count == 64 && colours[0].mBlue == 63,
+        "bank independence: copt bank 176 from top pack");
+    Check(manager.ResolvePalette("juncopt.dat", eAssetPackAsset::CoptSheet, 144, "cf1", "pc-dos", colours, count) &&
+        count == 16 && colours[0].mRed == 63 && colours[0].mGreen == 63,
+        "bank independence: copt bank 144 falls through to low pack");
+
+    manager.SetActivePacks({ "pallow", "paltop" });
+    Check(manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "pc-dos", colours, count) &&
+        colours[0].mGreen == 63 && colours[0].mRed == 0,
+        "reversed stack flips palette winner");
+
+    // Palette-only pack recolors without supplying sheet bytes.
+    manager.SetActivePacks({ "paltop" });
+    Check(manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos") == nullptr,
+        "palette-only pack supplies no sheet");
+    Check(manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf2", "pc-dos", colours, count),
+        "palette-only pack still supplies palette (cf2)");
+
+    // File+palette pack supplies both.
+    manager.SetActivePacks({ "pallow" });
+    int scale = 0;
+    auto buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && *buffer == pArmy, "file+palette pack supplies sheet");
+    Check(manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "pc-dos", colours, count) &&
+        colours[0].mGreen == 63, "file+palette pack supplies palette");
+
+    // Palette independence: sheet from one pack, palette from another.
+    manager.SetActivePacks({ "sheetonly", "paltop" });
+    buffer = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", &scale);
+    Check(buffer && *buffer == pArmy, "sheet resolves from sheet pack above palette pack");
+    Check(manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "pc-dos", colours, count) &&
+        colours[0].mRed == 63, "palette resolves independently from palette pack");
+
+    // No palette anywhere: stock palette stands.
+    manager.SetActivePacks({ "sheetonly" });
+    Check(!manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "pc-dos", colours, count),
+        "pack without palettes resolves no palette");
+    manager.SetActivePacks({});
+    Check(!manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "pc-dos", colours, count),
+        "empty stack resolves no palette");
+    manager.SetActivePacks({ "paltop" });
+    Check(!manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 176, "cf1", "pc-dos", colours, count),
+        "bank not belonging to the sheet resolves nothing");
+    Check(!manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "amiga", colours, count),
+        "palette resolution respects target platform");
+
+    // Supply is logged once per selection.
+    gLog.clear();
+    manager.SetActivePacks({ "paltop" });
+    manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "pc-dos", colours, count);
+    manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "pc-dos", colours, count);
+    int paletteLogs = 0;
+    for (const auto& line : gLog) {
+        if (line.find("palette bank 160") != std::string::npos)
+            ++paletteLogs;
+    }
+    Check(paletteLogs == 1, "palette supply logged once");
+}
+
 void TestStackListRoundTrip() {
     const auto stack = AssetPack_ParseStackList("junarmy-4x, desert-tiles,,junarmy-4x, ice-tiles ");
     Check(stack.size() == 3 && stack[0] == "junarmy-4x" && stack[1] == "desert-tiles" && stack[2] == "ice-tiles",
@@ -463,7 +643,7 @@ int main(int argc, char* argv[]) {
         std::printf("refusing to use test root without 'assetpack' in the path: %s\n", gRoot.c_str());
         return 2;
     }
-    const std::string cleanup = "rm -rf '" + gRoot + "' '" + gRoot + "-root2'";
+    const std::string cleanup = "rm -rf '" + gRoot + "' '" + gRoot + "-root2' '" + gRoot + "-palette'";
     if (std::system(cleanup.c_str()) != 0) {
         std::printf("cleanup failed\n");
         return 2;
@@ -477,6 +657,8 @@ int main(int argc, char* argv[]) {
     BuildPacks(army, army4x);
     TestDiscoveryAndResolution(army);
     TestLayering(army);
+    TestPaletteParsing();
+    TestPaletteResolution(army);
     TestStackListRoundTrip();
     TestMultiRootPriority(army);
 

@@ -31,6 +31,32 @@ const sSheetLayout& SheetLayout(eAssetPackAsset pAsset) {
     return pAsset == eAssetPackAsset::CoptSheet ? copt : army;
 }
 
+// Palette banks the PC loader installs per sheet (bank start index in
+// the 256-colour palette, colour count): army 0xA0/16 from 0xD200;
+// copt 0x90/16 from 0xD360 and 0xB0/64 from 0xD2A0.
+struct sPaletteBank {
+    eAssetPackAsset mAsset;
+    int mBankStart;
+    int mColourCount;
+};
+
+const sPaletteBank kPaletteBanks[] = {
+    { eAssetPackAsset::ArmySheet, 160, 16 },
+    { eAssetPackAsset::CoptSheet, 144, 16 },
+    { eAssetPackAsset::CoptSheet, 176, 64 },
+};
+
+// Colour count for a bank on any PC sheet, or 0 when no sheet uses
+// that bank. Manifest parsing validates against this; resolution
+// additionally requires the bank to belong to the requested sheet.
+int KnownPaletteBankColourCount(int pBankStart) {
+    for (const auto& bank : kPaletteBanks) {
+        if (bank.mBankStart == pBankStart)
+            return bank.mColourCount;
+    }
+    return 0;
+}
+
 // PC tile banks hold 20x12 tiles of 16x16 pixels at a 320-byte row
 // stride (see PrepareMapTiles), so the tile area ends at 0xF000. The
 // base bank also carries the 128-colour terrain palette at 0xFA00.
@@ -77,6 +103,94 @@ bool ReadString(const Json& pObject, const char* pKey, bool pRequired, std::stri
     return true;
 }
 
+// Strict decimal bank key: digits only, value 0-255.
+bool ParseBankKey(const std::string& pKey, int& pOut) {
+    if (pKey.empty() || pKey.size() > 3)
+        return false;
+    int value = 0;
+    for (const char c : pKey) {
+        if (c < '0' || c > '9')
+            return false;
+        value = value * 10 + (c - '0');
+    }
+    if (value > 255)
+        return false;
+    pOut = value;
+    return true;
+}
+
+// "#RRGGBB" (8-bit hex) to a 6-bit VGA colour (>>2 per channel).
+bool ParseHexColour(const std::string& pText, sAssetPackPaletteColor& pOut) {
+    if (pText.size() != 7 || pText[0] != '#')
+        return false;
+    const auto hexDigit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    int channels[3] = { 0, 0, 0 };
+    for (int i = 0; i < 3; ++i) {
+        const int hi = hexDigit(pText[1 + i * 2]);
+        const int lo = hexDigit(pText[2 + i * 2]);
+        if (hi < 0 || lo < 0)
+            return false;
+        channels[i] = (hi * 16 + lo) >> 2;
+    }
+    pOut.mRed = static_cast<std::uint8_t>(channels[0]);
+    pOut.mGreen = static_cast<std::uint8_t>(channels[1]);
+    pOut.mBlue = static_cast<std::uint8_t>(channels[2]);
+    return true;
+}
+
+// "palettes": { "<bankStart>": ["#RRGGBB", ...], ... } on a
+// sprite_sheet entry. Every bank must be a known PC sheet bank with
+// exactly the engine's colour count for it; anything else rejects
+// the manifest, consistent with the parser's strictness elsewhere.
+bool ParsePalettes(const Json& pEntry, sAssetPackContent& pOut, std::string& pError) {
+    const auto palettes = pEntry.find("palettes");
+    if (palettes == pEntry.end())
+        return true;
+    if (pOut.mKind != "sprite_sheet") {
+        pError = "\"palettes\" is only valid on sprite_sheet entries";
+        return false;
+    }
+    if (!palettes->is_object() || palettes->empty()) {
+        pError = "\"palettes\" is not a non-empty object";
+        return false;
+    }
+    for (const auto& item : palettes->items()) {
+        const std::string& key = item.key();
+        const Json& colours = item.value();
+        int bankStart = 0;
+        if (!ParseBankKey(key, bankStart)) {
+            pError = "palette bank key \"" + key + "\" is not a number 0-255";
+            return false;
+        }
+        const int expected = KnownPaletteBankColourCount(bankStart);
+        if (expected == 0) {
+            pError = "unknown palette bank " + key + " (known banks: 144, 160, 176)";
+            return false;
+        }
+        if (!colours.is_array() || static_cast<int>(colours.size()) != expected) {
+            pError = "palette bank " + key + " must list exactly " +
+                std::to_string(expected) + " colours";
+            return false;
+        }
+        std::vector<sAssetPackPaletteColor> parsed;
+        for (const auto& colour : colours) {
+            sAssetPackPaletteColor value;
+            if (!colour.is_string() || !ParseHexColour(colour.get<std::string>(), value)) {
+                pError = "palette bank " + key + " has a colour that is not \"#RRGGBB\"";
+                return false;
+            }
+            parsed.push_back(value);
+        }
+        pOut.mPalettes[bankStart] = std::move(parsed);
+    }
+    return true;
+}
+
 bool ParseContent(const Json& pEntry, sAssetPackContent& pOut, std::string& pError) {
     if (!pEntry.is_object()) {
         pError = "contents entry is not an object";
@@ -98,16 +212,31 @@ bool ParseContent(const Json& pEntry, sAssetPackContent& pOut, std::string& pErr
     }
     pOut.mReplaces = AssetPack_NormalizeAssetName(replaces);
 
-    if (!ReadString(pEntry, "file", true, pOut.mFile, pError))
+    if (!ParsePalettes(pEntry, pOut, pError))
         return false;
-    if (!IsPlainFilename(pOut.mFile)) {
-        pError = "\"file\" is not a plain filename: \"" + pOut.mFile + "\"";
+
+    // "file" is required unless the entry is palette-only (palettes
+    // with no sheet file recolor whatever sheet resolution supplies).
+    const bool hasFile = pEntry.find("file") != pEntry.end();
+    if (hasFile) {
+        if (!ReadString(pEntry, "file", true, pOut.mFile, pError))
+            return false;
+        if (!IsPlainFilename(pOut.mFile)) {
+            pError = "\"file\" is not a plain filename: \"" + pOut.mFile + "\"";
+            return false;
+        }
+    } else if (pOut.mPalettes.empty()) {
+        pError = "missing \"file\" (only palette-only entries may omit it)";
         return false;
     }
 
     const auto variants = pEntry.find("variants");
     if (variants == pEntry.end())
         return true;
+    if (!hasFile) {
+        pError = "\"variants\" require a \"file\" (palette-only entries have no sheet variants)";
+        return false;
+    }
     if (!variants->is_array()) {
         pError = "\"variants\" is not an array";
         return false;
@@ -284,6 +413,14 @@ bool AssetPack_TargetMatches(const sAssetPackManifest& pManifest, const std::str
         return false;
     const std::string release = ToLower(pRelease);
     return std::find(pManifest.mReleases.begin(), pManifest.mReleases.end(), release) != pManifest.mReleases.end();
+}
+
+int AssetPack_PaletteBankColourCount(eAssetPackAsset pAsset, int pBankStart) {
+    for (const auto& bank : kPaletteBanks) {
+        if (bank.mAsset == pAsset && bank.mBankStart == pBankStart)
+            return bank.mColourCount;
+    }
+    return 0;
 }
 
 bool AssetPack_ValidateSheet(const std::uint8_t* pData, size_t pSize, eAssetPackAsset pAsset, int pScale, std::string* pReason) {
@@ -485,6 +622,48 @@ tSharedBuffer cAssetPackManager::Resolve(const std::string& pReplaces, eAssetPac
     return nullptr;
 }
 
+bool cAssetPackManager::ResolvePalette(const std::string& pReplaces, eAssetPackAsset pAsset, int pBankStart,
+                                       const std::string& pRelease, const std::string& pPlatform,
+                                       sAssetPackPaletteColor* pOut, size_t& pOutCount) {
+    pOutCount = 0;
+    const int expected = AssetPack_PaletteBankColourCount(pAsset, pBankStart);
+    if (expected == 0 || !pOut || mActivePackIds.empty())
+        return false;
+
+    EnsureRefreshed();
+    const std::string normalized = AssetPack_NormalizeAssetName(pReplaces);
+
+    for (const std::string& id : mActivePackIds) {
+        const sAssetPack* pack = FindPack(id);
+        if (!pack) {
+            LogOnce("missing-pack:" + id,
+                "Selected asset pack \"" + id + "\" was not found; skipping it");
+            continue;
+        }
+        if (!AssetPack_TargetMatches(pack->mManifest, pRelease, pPlatform))
+            continue;
+        for (const auto& entry : pack->mManifest.mContents) {
+            if (entry.mReplaces != normalized || entry.mKind != "sprite_sheet")
+                continue;
+            const auto bank = entry.mPalettes.find(pBankStart);
+            if (bank == entry.mPalettes.end())
+                continue;
+            // Parse validation guarantees the count; re-check so a
+            // hand-built manifest can never overrun the caller's bank.
+            if (static_cast<int>(bank->second.size()) != expected)
+                continue;
+            for (int i = 0; i < expected; ++i)
+                pOut[i] = bank->second[static_cast<size_t>(i)];
+            pOutCount = static_cast<size_t>(expected);
+            LogOnce("palette:" + pack->mId + ":" + normalized + ":" + std::to_string(pBankStart),
+                "Asset pack \"" + pack->mManifest.mName + "\" provides palette bank " +
+                std::to_string(pBankStart) + " for " + normalized);
+            return true;
+        }
+    }
+    return false;
+}
+
 void cAssetPackManager::NoteShadowedEntries(size_t pWinnerIndex, const std::string& pNormalizedReplaces,
                                             const std::string& pRelease, const std::string& pPlatform) {
     for (size_t index = pWinnerIndex + 1; index < mActivePackIds.size(); ++index) {
@@ -515,6 +694,12 @@ tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const 
         // Partial packs are the normal case (e.g. a soldier pack with no
         // tile banks): not listing a target is not a problem, so stay
         // silent and let resolution fall through to the next pack/base.
+        return nullptr;
+    }
+
+    if (content->mFile.empty()) {
+        // Palette-only entry: supplies colours via ResolvePalette,
+        // never sheet bytes.
         return nullptr;
     }
 

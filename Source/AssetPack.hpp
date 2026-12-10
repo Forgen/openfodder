@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -39,11 +40,24 @@ struct sAssetPackVariant {
     std::string mFile;          // plain filename inside the pack folder
 };
 
+// One palette colour in 6-bit VGA range (0-63 per channel), matching
+// the values stored in sheet tails. Manifest colours are written as
+// 8-bit "#RRGGBB" hex and converted with >>2 at parse time.
+struct sAssetPackPaletteColor {
+    std::uint8_t mRed = 0;
+    std::uint8_t mGreen = 0;
+    std::uint8_t mBlue = 0;
+};
+
 struct sAssetPackContent {
     std::string mKind;          // "sprite_sheet" or "tile_bank"
     std::string mReplaces;      // base asset filename, normalized (lowercase, .dat)
-    std::string mFile;          // 1x replacement file in the pack folder
+    std::string mFile;          // 1x replacement file in the pack folder (empty = palette-only entry)
     std::vector<sAssetPackVariant> mVariants;
+    // Exact palettes by bank start index (e.g. 160 for the army sheet),
+    // sprite_sheet entries only. A palette-only entry (no mFile)
+    // recolors whatever sheet resolution supplies for mReplaces.
+    std::map<int, std::vector<sAssetPackPaletteColor>> mPalettes;
 };
 
 struct sAssetPackManifest {
@@ -100,6 +114,12 @@ bool AssetPack_ValidateSheet(const std::uint8_t* pData, size_t pSize, eAssetPack
 // 0xFA00; the sub bank must cover the full tile area.
 bool AssetPack_ValidateTileBank(const std::uint8_t* pData, size_t pSize, eAssetPackAsset pAsset, std::string* pReason = nullptr);
 
+// Colour count of a palette bank the engine loads for a PC sheet:
+// army bank 160 -> 16; copt banks 144 -> 16 and 176 -> 64. Returns 0
+// when the bank is not one the sheet uses (manifests declaring such a
+// bank for any sheet are rejected; resolution also checks per-asset).
+int AssetPack_PaletteBankColourCount(eAssetPackAsset pAsset, int pBankStart);
+
 // Lowercase asset-name normalization used for replaces matching: trims
 // padding, drops any directory part, and appends ".dat" when the name
 // has no extension (engine sheet names are extensionless stems).
@@ -144,6 +164,21 @@ public:
     // does not target pRelease/pPlatform supplies nothing.
     tSharedBuffer Resolve(const std::string& pReplaces, eAssetPackAsset pAsset, int pDesiredScale,
                           const std::string& pRelease, const std::string& pPlatform, int* pOutScale = nullptr);
+
+    // Resolve an exact palette for one bank of a sheet target.
+    // Palette resolution is independent of sheet resolution: the
+    // highest-priority active pack whose sprite_sheet entry for
+    // pReplaces declares pBankStart supplies the colours, whether the
+    // sheet itself came from that pack, another pack, or stock. This
+    // is what makes palette-only packs (recolor packs with no sheet
+    // file) work. On success pOut receives pOutCount 6-bit colours
+    // (bank size per AssetPack_PaletteBankColourCount) and the supply
+    // is logged once per selection. POC semantics: per-sprite
+    // composition, when it lands, would refine which pack's palette
+    // applies per sprite; bank-level priority is the simple rule here.
+    bool ResolvePalette(const std::string& pReplaces, eAssetPackAsset pAsset, int pBankStart,
+                        const std::string& pRelease, const std::string& pPlatform,
+                        sAssetPackPaletteColor* pOut, size_t& pOutCount);
 
 private:
     void EnsureRefreshed();
