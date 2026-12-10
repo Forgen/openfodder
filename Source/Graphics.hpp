@@ -283,12 +283,6 @@ protected:
 
 	cGraphics(cFodder& pGame, SpriteTables pSpriteTables, SidebarLayout pSidebarLayout);
 	virtual SpriteTable GameplaySpriteTable() const = 0;
-
-	// Asset-pack partial composition (#138): sprite geometry for
-	// the pack core, which does not own the sprite tables. Platforms
-	// without pack-composed sheets keep the defaults (no table).
-	virtual int PackSpriteCount(eAssetPackAsset) const { return -1; }
-	virtual bool PackSpriteRects(eAssetPackAsset, int, std::vector<sAssetPackSpriteRect>&) const { return false; }
 	virtual void DrawMapTiles(const MapTileDrawing::Region& pRegion, cSurface& pTarget, MapTileDrawing::Pass pPass) = 0;
 
 	cSurface* const		mSurface;
@@ -333,6 +327,12 @@ private:
 		const std::string& pTop, const std::string& pBottom);
 
 public:
+	// Asset-pack partial composition (#138): sprite geometry for
+	// the pack core, which does not own the sprite tables. Platforms
+	// without pack-composed sheets keep the defaults (no table).
+	virtual int PackSpriteCount(eAssetPackAsset) const { return -1; }
+	virtual bool PackSpriteRects(eAssetPackAsset, int, std::vector<sAssetPackSpriteRect>&) const { return false; }
+
 	const ConsoleBriefingFont* BriefingFont();
 	bool ApplyBriefingFontPalette(cSurface& pTarget, bool pUseNow = true);
 	cSurface* PrepareMenuPalette(cSurface& pTarget, bool pIncludeDesktop = false);
