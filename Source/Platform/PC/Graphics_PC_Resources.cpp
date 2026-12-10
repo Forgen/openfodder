@@ -88,8 +88,12 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
     // sheets; the resolution API already carries the desired scale.
     const std::string packRelease = mGame.AssetPackTargetRelease();
     const std::string packPlatform = mGame.AssetPackTargetPlatform();
+    std::vector<std::string> packSupplied;
     const auto packResolve = [&](const std::string& pFilename, eAssetPackAsset pAsset) {
-        return mGame.AssetPacks().Resolve(pFilename, pAsset, 1, packRelease, packPlatform);
+        auto resolved = mGame.AssetPacks().Resolve(pFilename, pAsset, 1, packRelease, packPlatform);
+        if (resolved && !resolved->empty())
+            packSupplied.push_back(AssetPack_NormalizeAssetName(pFilename));
+        return resolved;
     };
     // Exact pack palettes (#138 POC): after a sheet's palette loads
     // from its tail, a pack-declared bank palette overrides it in
@@ -144,6 +148,7 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
 	mSpriteSheet_InGame1.LoadPalette(0xD200, 0x10, 0xA0);
 	mSpriteSheet_InGame1.CopyPalette(&mPalette[0xA0], 0x10, 0xA0);
 	applyPackPalette(mSpriteSheet_InGame1, armySheet, eAssetPackAsset::ArmySheet, 0xA0, 0x10);
+	mGame.AssetPacks().LogMapSummary(packSupplied, armySheet);
 	return true;
 }
 

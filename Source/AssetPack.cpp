@@ -792,6 +792,23 @@ void cAssetPackManager::NoteShadowedEntries(size_t pWinnerIndex, const std::stri
     }
 }
 
+void cAssetPackManager::LogMapSummary(const std::vector<std::string>& pSupplied, const std::string& pArmySheet) {
+    if (mActivePackIds.empty() || !mIo.mLog)
+        return;
+    if (pSupplied.empty()) {
+        mIo.mLog("Asset packs are active but supplied no assets for this map (army sheet " +
+            pArmySheet + "); the active packs may not cover this terrain or release");
+        return;
+    }
+    std::string list;
+    for (size_t i = 0; i < pSupplied.size(); ++i) {
+        if (i)
+            list += ", ";
+        list += pSupplied[i];
+    }
+    mIo.mLog("Asset packs supplied for this map: " + list);
+}
+
 tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
                                                  eAssetPackAsset pAsset, int pDesiredScale,
                                                  const std::string& pRelease, int* pOutScale) {
