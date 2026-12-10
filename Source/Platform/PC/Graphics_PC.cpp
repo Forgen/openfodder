@@ -104,6 +104,43 @@ cGraphics::SpriteTable cGraphics_PC::GameplaySpriteTable() const {
 		? mSpriteSheetTypes_InGame_PC2 : mSpriteSheetTypes_InGame_PC;
 }
 
+int cGraphics_PC::PackSpriteCount(eAssetPackAsset) const {
+	return mGame.mVersionCurrent->isCannonFodder2()
+		? static_cast<int>(std::size(mSpriteSheetFrameCounts_InGame_PC2))
+		: static_cast<int>(std::size(mSpriteSheetFrameCounts_InGame_PC));
+}
+
+bool cGraphics_PC::PackSpriteRects(eAssetPackAsset pAsset, int pSpriteIndex,
+	std::vector<sAssetPackSpriteRect>& pOutRects) const {
+	const bool cannonFodder2 = mGame.mVersionCurrent->isCannonFodder2();
+	const SpriteTable table = GameplaySpriteTable();
+	const uint8* frameCounts = cannonFodder2
+		? mSpriteSheetFrameCounts_InGame_PC2 : mSpriteSheetFrameCounts_InGame_PC;
+	const int spriteCount = PackSpriteCount(pAsset);
+	if (pSpriteIndex < 0 || pSpriteIndex >= spriteCount)
+		return false;
+
+	// The gameplay table mixes army (eGFX_IN_GAME) and helicopter
+	// (eGFX_IN_GAME2) sprites in one index space; a sprite belongs
+	// to a sheet through its frames' segment.
+	const uint16 segment = pAsset == eAssetPackAsset::CoptSheet ? eGFX_IN_GAME2 : eGFX_IN_GAME;
+	const sSpriteSheet* frames = table[pSpriteIndex];
+	for (int frame = 0; frame < frameCounts[pSpriteIndex]; ++frame) {
+		const sSpriteSheet& entry = frames[frame];
+		if (entry.mLoadSegment != segment)
+			continue;
+		// mLoadOffset is a byte offset into the packed sheet:
+		// row = offset / stride, x = (offset % stride) * 2 pixels.
+		sAssetPackSpriteRect rect;
+		rect.mX = (entry.mLoadOffset % PackedSpriteStride) * 2;
+		rect.mY = entry.mLoadOffset / PackedSpriteStride;
+		rect.mWidth = entry.mColCount;
+		rect.mHeight = entry.mRowCount;
+		pOutRects.push_back(rect);
+	}
+	return !pOutRects.empty();
+}
+
 void cGraphics_PC::PrepareMapTiles(tSharedBuffer pBase, tSharedBuffer pSub) {
 	constexpr int tileSize = MapTileDrawing::TileSize;
 	constexpr size_t bankTiles = PcTilesPerRow * 12;

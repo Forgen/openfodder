@@ -2583,6 +2583,17 @@ void cFodder::AssetPacks_Init()
     io.mLog = [](const std::string& pMessage) {
         g_Debugger->Notice(pMessage);
     };
+    // Partial-pack composition reads sprite geometry from the
+    // current version's graphics; before a version is selected
+    // there is no table, reported as -1/false so pack scanning
+    // defers range checks to composition time.
+    io.mSpriteCount = [this](eAssetPackAsset pAsset) {
+        return mGraphics ? mGraphics->PackSpriteCount(pAsset) : -1;
+    };
+    io.mSpriteRects = [this](eAssetPackAsset pAsset, int pSpriteIndex,
+                             std::vector<sAssetPackSpriteRect>& pOutRects) {
+        return mGraphics && mGraphics->PackSpriteRects(pAsset, pSpriteIndex, pOutRects);
+    };
     mAssetPacks.SetIo(io);
     mAssetPacks.SetRoots(g_ResourceMan->getValidPaths());
     mAssetPacks.Refresh();

@@ -31,6 +31,9 @@ const extern uint8 mUnkStringModifier_Recruit[];
 
 class cGraphics_PC : public cGraphics {
 	SpriteTable GameplaySpriteTable() const override;
+	int PackSpriteCount(eAssetPackAsset pAsset) const override;
+	bool PackSpriteRects(eAssetPackAsset pAsset, int pSpriteIndex,
+		std::vector<sAssetPackSpriteRect>& pOutRects) const override;
 	void DrawMapTiles(const MapTileDrawing::Region& pRegion, cSurface& pTarget, MapTileDrawing::Pass pPass) override;
 
 	void LoadRgbPalette(const uint8* pBuffer, uint32 pColors, uint32 pColorID = 0);

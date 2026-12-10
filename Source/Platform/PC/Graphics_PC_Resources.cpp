@@ -95,6 +95,27 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
             packSupplied.push_back(AssetPack_NormalizeAssetName(pFilename));
         return resolved;
     };
+    // Sprite sheets compose (#138 partial packs): the stock sheet
+    // loads first, then the pack stack applies over it — whole-sheet
+    // entries replace it, partial entries copy only their listed
+    // sprites. A null result keeps the stock sheet untouched, so
+    // with no pack selected this is exactly the original path.
+    const auto packComposeSheet = [&](const std::string& pFilename, eAssetPackAsset pAsset) {
+        auto stock = pResources.fileGet(pFilename);
+        if (!stock || stock->empty()) {
+            // No stock sheet to compose over (broken install);
+            // a whole-sheet pack entry can still supply one.
+            auto resolved = packResolve(pFilename, pAsset);
+            return (resolved && !resolved->empty()) ? resolved : stock;
+        }
+        auto composed = mGame.AssetPacks().ResolveComposed(pFilename, pAsset, 1,
+            packRelease, packPlatform, stock);
+        if (composed && !composed->empty()) {
+            packSupplied.push_back(AssetPack_NormalizeAssetName(pFilename));
+            return composed;
+        }
+        return stock;
+    };
     // Exact pack palettes (#138 POC): after a sheet's palette loads
     // from its tail, a pack-declared bank palette overrides it in
     // both the sheet palette and the graphics palette. Palette
@@ -131,9 +152,7 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
         LoadRgbPalette(base.data() + paletteOffset, terrainColors);
 
 	const std::string helicopterSheet = EnsureExtension(pAssets.mHelicopterSheet, ".dat");
-	auto helicopterData = packResolve(helicopterSheet, eAssetPackAsset::CoptSheet);
-	mSpriteSheet_InGame2.mData = (helicopterData && !helicopterData->empty())
-		? helicopterData : pResources.fileGet(helicopterSheet);
+	mSpriteSheet_InGame2.mData = packComposeSheet(helicopterSheet, eAssetPackAsset::CoptSheet);
 	mSpriteSheet_InGame2.LoadPalette(0xD360, 0x10, 0x90);
 	mSpriteSheet_InGame2.LoadPalette(0xD2A0, 0x40, 0xB0);
 	mSpriteSheet_InGame2.CopyPalette(&mPalette[0x90], 0x10, 0x90);
@@ -142,9 +161,7 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
 	applyPackPalette(mSpriteSheet_InGame2, helicopterSheet, eAssetPackAsset::CoptSheet, 0xB0, 0x40);
 
 	const std::string armySheet = EnsureExtension(pAssets.mArmySheet, ".dat");
-	auto armyData = packResolve(armySheet, eAssetPackAsset::ArmySheet);
-	mSpriteSheet_InGame1.mData = (armyData && !armyData->empty())
-		? armyData : pResources.fileGet(armySheet);
+	mSpriteSheet_InGame1.mData = packComposeSheet(armySheet, eAssetPackAsset::ArmySheet);
 	mSpriteSheet_InGame1.LoadPalette(0xD200, 0x10, 0xA0);
 	mSpriteSheet_InGame1.CopyPalette(&mPalette[0xA0], 0x10, 0xA0);
 	applyPackPalette(mSpriteSheet_InGame1, armySheet, eAssetPackAsset::ArmySheet, 0xA0, 0x10);
