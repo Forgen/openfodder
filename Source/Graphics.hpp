@@ -28,6 +28,8 @@ class cFodder;
 class cMapData;
 class cResources;
 struct sSpriteSheet;
+enum class eAssetPackAsset;
+struct sAssetPackSpriteRect;
 namespace MapTileDrawing {
 	struct Region;
 	enum class Pass;
