@@ -268,6 +268,65 @@ bool ParsePaletteBanks(const Json& pPalettes,
     return true;
 }
 
+bool ParseContentSprites(const Json& pEntry, sAssetPackContent& pOut, std::string& pError) {
+    const auto sprites = pEntry.find("sprites");
+    if (sprites == pEntry.end())
+        return true;
+    if (pOut.mKind != "sprite_sheet") {
+        pError = "\"sprites\" is only valid on sprite_sheet entries";
+        return false;
+    }
+    if (!sprites->is_array() || sprites->empty()) {
+        pError = "\"sprites\" is not a non-empty array";
+        return false;
+    }
+    for (const auto& sprite : *sprites) {
+        if (!sprite.is_number_integer()) {
+            pError = "\"sprites\" entry is not an integer sprite index";
+            return false;
+        }
+        const int index = sprite.get<int>();
+        if (index < 0) {
+            pError = "\"sprites\" entry " + std::to_string(index) + " is negative";
+            return false;
+        }
+        if (std::find(pOut.mSprites.begin(), pOut.mSprites.end(), index) != pOut.mSprites.end()) {
+            pError = "duplicate \"sprites\" entry " + std::to_string(index);
+            return false;
+        }
+        pOut.mSprites.push_back(index);
+    }
+    return true;
+}
+
+bool ParseContentPaletteMode(const Json& pEntry, sAssetPackContent& pOut, std::string& pError) {
+    // Default: partial entries keep the base tail, whole-sheet
+    // entries take the pack tail (the pre-partial behaviour).
+    pOut.mPaletteMode = pOut.IsPartial() ? eAssetPackPaletteMode::Base
+                                         : eAssetPackPaletteMode::Pack;
+    const auto palette = pEntry.find("palette");
+    if (palette == pEntry.end())
+        return true;
+    if (pOut.mKind != "sprite_sheet") {
+        pError = "\"palette\" is only valid on sprite_sheet entries";
+        return false;
+    }
+    if (!palette->is_string()) {
+        pError = "\"palette\" is not a string";
+        return false;
+    }
+    const std::string mode = ToLower(Trim(palette->get<std::string>()));
+    if (mode == "base") {
+        pOut.mPaletteMode = eAssetPackPaletteMode::Base;
+    } else if (mode == "pack") {
+        pOut.mPaletteMode = eAssetPackPaletteMode::Pack;
+    } else {
+        pError = "\"palette\" value \"" + palette->get<std::string>() + "\" is not \"base\" or \"pack\"";
+        return false;
+    }
+    return true;
+}
+
 bool ParseContent(const Json& pEntry, sAssetPackContent& pOut, std::string& pError) {
     if (!pEntry.is_object()) {
         pError = "contents entry is not an object";
@@ -295,10 +354,18 @@ bool ParseContent(const Json& pEntry, sAssetPackContent& pOut, std::string& pErr
         return false;
     if (!ParseContentReleases(pEntry, pOut, pError))
         return false;
+    if (!ParseContentSprites(pEntry, pOut, pError))
+        return false;
+    if (!ParseContentPaletteMode(pEntry, pOut, pError))
+        return false;
 
     // "file" is required unless the entry is palette-only (palettes
     // with no sheet file recolor whatever sheet resolution supplies).
     const bool hasFile = pEntry.find("file") != pEntry.end();
+    if (pOut.IsPartial() && !hasFile) {
+        pError = "\"sprites\" require a \"file\" (palette-only entries provide no sprites)";
+        return false;
+    }
     if (hasFile) {
         if (!ReadString(pEntry, "file", true, pOut.mFile, pError))
             return false;
@@ -576,6 +643,118 @@ bool AssetPack_ValidateTileBank(const std::uint8_t* pData, size_t pSize, eAssetP
     return true;
 }
 
+namespace {
+
+// PC sprite sheets are packed 4bpp at a 160-byte row stride (320
+// pixels) at 1x; a scale-S sheet strides 160*S bytes.
+constexpr int kSheetStrideBytes = 160;
+constexpr int kSheetWidthPixels = 320;
+
+size_t SheetPixelArea(eAssetPackAsset pAsset, int pScale) {
+    return SheetLayout(pAsset).mPixelArea * static_cast<size_t>(pScale) * static_cast<size_t>(pScale);
+}
+
+int SheetRows(eAssetPackAsset pAsset, int pScale) {
+    return static_cast<int>(SheetPixelArea(pAsset, pScale) / (kSheetStrideBytes * pScale));
+}
+
+int ReadNibble(const std::uint8_t* pData, size_t pSize, int pStrideBytes, int pX, int pY) {
+    const size_t offset = static_cast<size_t>(pY) * static_cast<size_t>(pStrideBytes) + static_cast<size_t>(pX / 2);
+    if (offset >= pSize)
+        return -1;
+    const std::uint8_t byte = pData[offset];
+    return (pX % 2 == 0) ? (byte >> 4) : (byte & 0xF);
+}
+
+void WriteNibble(std::vector<std::uint8_t>& pData, int pStrideBytes, int pX, int pY, int pValue) {
+    const size_t offset = static_cast<size_t>(pY) * static_cast<size_t>(pStrideBytes) + static_cast<size_t>(pX / 2);
+    if (offset >= pData.size())
+        return;
+    std::uint8_t& byte = pData[offset];
+    if (pX % 2 == 0)
+        byte = static_cast<std::uint8_t>((byte & 0x0F) | (pValue << 4));
+    else
+        byte = static_cast<std::uint8_t>((byte & 0xF0) | pValue);
+}
+
+// Block-replicate a whole pixel area from pSrcScale to pDstScale
+// (destination >= source, both in {1,2,4}).
+void UpscalePixels(std::vector<std::uint8_t>& pDst, int pDstScale,
+                   const std::uint8_t* pSrc, size_t pSrcSize, int pSrcScale,
+                   eAssetPackAsset pAsset) {
+    const int dstStride = kSheetStrideBytes * pDstScale;
+    const int srcStride = kSheetStrideBytes * pSrcScale;
+    const int dstWidth = kSheetWidthPixels * pDstScale;
+    const int dstRows = SheetRows(pAsset, pDstScale);
+    for (int y = 0; y < dstRows; ++y) {
+        const int srcY = y * pSrcScale / pDstScale;
+        for (int x = 0; x < dstWidth; ++x) {
+            const int value = ReadNibble(pSrc, pSrcSize, srcStride, x * pSrcScale / pDstScale, srcY);
+            if (value >= 0)
+                WriteNibble(pDst, dstStride, x, y, value);
+        }
+    }
+}
+
+// Copy the palette regions of a sheet tail (the byte ranges the PC
+// loader reads palettes from) from a source sheet into the canvas.
+// Region offsets shift with scale; copying region-by-region keeps
+// this correct when sheet tails differ in length.
+void CopyPaletteTail(std::vector<std::uint8_t>& pDst, int pDstScale,
+                     const std::uint8_t* pSrc, size_t pSrcSize, int pSrcScale,
+                     eAssetPackAsset pAsset) {
+    const sSheetLayout& layout = SheetLayout(pAsset);
+    const size_t dstShift = layout.mPixelArea * (static_cast<size_t>(pDstScale) * pDstScale - 1);
+    const size_t srcShift = layout.mPixelArea * (static_cast<size_t>(pSrcScale) * pSrcScale - 1);
+    for (size_t i = 0; i < layout.mPaletteCount; ++i) {
+        const size_t bytes = layout.mPalettes[i].second * 3;
+        const size_t srcStart = layout.mPalettes[i].first + srcShift;
+        const size_t dstStart = layout.mPalettes[i].first + dstShift;
+        if (srcStart + bytes > pSrcSize || dstStart + bytes > pDst.size())
+            continue;
+        std::copy(pSrc + srcStart, pSrc + srcStart + bytes, pDst.begin() + dstStart);
+    }
+}
+
+} // namespace
+
+bool AssetPack_CopySpriteRect(std::vector<std::uint8_t>& pDst, int pDstScale,
+                              const std::uint8_t* pSrc, size_t pSrcSize, int pSrcScale,
+                              eAssetPackAsset pAsset, const sAssetPackSpriteRect& pRect) {
+    if (!pSrc || pRect.mWidth <= 0 || pRect.mHeight <= 0)
+        return false;
+    if (pDstScale < pSrcScale)
+        return false;
+    const int dstStride = kSheetStrideBytes * pDstScale;
+    const int srcStride = kSheetStrideBytes * pSrcScale;
+    const int dstWidth = kSheetWidthPixels * pDstScale;
+    const int dstRows = SheetRows(pAsset, pDstScale);
+    const int srcRows = SheetRows(pAsset, pSrcScale);
+
+    bool copied = false;
+    const int dstX0 = pRect.mX * pDstScale;
+    const int dstY0 = pRect.mY * pDstScale;
+    const int dstX1 = (pRect.mX + pRect.mWidth) * pDstScale;
+    const int dstY1 = (pRect.mY + pRect.mHeight) * pDstScale;
+    for (int y = dstY0; y < dstY1; ++y) {
+        if (y < 0 || y >= dstRows)
+            continue;
+        const int srcY = y * pSrcScale / pDstScale;
+        if (srcY < 0 || srcY >= srcRows)
+            continue;
+        for (int x = dstX0; x < dstX1; ++x) {
+            if (x < 0 || x >= dstWidth)
+                continue;
+            const int value = ReadNibble(pSrc, pSrcSize, srcStride, x * pSrcScale / pDstScale, srcY);
+            if (value < 0)
+                continue;
+            WriteNibble(pDst, dstStride, x, y, value);
+            copied = true;
+        }
+    }
+    return copied;
+}
+
 void cAssetPackManager::SetIo(sAssetPackIo pIo) {
     mIo = std::move(pIo);
 }
@@ -588,6 +767,50 @@ void cAssetPackManager::SetRoots(std::vector<std::string> pRoots) {
 void cAssetPackManager::EnsureRefreshed() {
     if (!mRefreshed)
         Refresh();
+}
+
+// Sheet asset kind from a normalized replaces name, by the same
+// stem convention the map loader uses ("...army.dat" / "...copt.dat").
+// Returns false for names the PC loader never asks packs for.
+bool SheetAssetForName(const std::string& pNormalizedReplaces, eAssetPackAsset& pOut) {
+    const auto endsWith = [&pNormalizedReplaces](const char* pSuffix) {
+        const size_t length = std::string(pSuffix).size();
+        return pNormalizedReplaces.size() >= length &&
+            pNormalizedReplaces.compare(pNormalizedReplaces.size() - length, length, pSuffix) == 0;
+    };
+    if (endsWith("army.dat")) {
+        pOut = eAssetPackAsset::ArmySheet;
+        return true;
+    }
+    if (endsWith("copt.dat")) {
+        pOut = eAssetPackAsset::CoptSheet;
+        return true;
+    }
+    return false;
+}
+
+bool cAssetPackManager::ValidateSpriteIndices(const sAssetPackManifest& pManifest, std::string& pError) {
+    if (!mIo.mSpriteCount)
+        return true;
+    for (const auto& entry : pManifest.mContents) {
+        if (!entry.IsPartial())
+            continue;
+        eAssetPackAsset asset;
+        if (!SheetAssetForName(entry.mReplaces, asset))
+            continue;
+        const int count = mIo.mSpriteCount(asset);
+        if (count < 0)
+            continue;   // table not available yet; composition re-checks
+        for (const int spriteIndex : entry.mSprites) {
+            if (spriteIndex >= count) {
+                pError = "\"sprites\" entry " + std::to_string(spriteIndex) + " for \"" +
+                    entry.mReplaces + "\" is outside the sprite table (0-" +
+                    std::to_string(count - 1) + ")";
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void cAssetPackManager::LogOnce(const std::string& pKey, const std::string& pMessage) {
@@ -624,6 +847,11 @@ void cAssetPackManager::Refresh() {
             std::string error;
             const std::string manifestText(manifestBuffer->begin(), manifestBuffer->end());
             if (!AssetPack_ParseManifest(manifestText, pack.mManifest, error)) {
+                LogOnce("manifest:" + folder,
+                    "Asset pack \"" + folder + "\" ignored: " + error);
+                continue;
+            }
+            if (!ValidateSpriteIndices(pack.mManifest, error)) {
                 LogOnce("manifest:" + folder,
                     "Asset pack \"" + folder + "\" ignored: " + error);
                 continue;
@@ -812,29 +1040,8 @@ void cAssetPackManager::LogMapSummary(const std::vector<std::string>& pSupplied,
 tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
                                                  eAssetPackAsset pAsset, int pDesiredScale,
                                                  const std::string& pRelease, int* pOutScale) {
-    const sAssetPackContent* content = nullptr;
-    bool listedForOtherRelease = false;
-    for (const auto& entry : pPack.mManifest.mContents) {
-        if (entry.mReplaces != pNormalizedReplaces)
-            continue;
-        if (ContentAppliesToRelease(entry, pRelease)) {
-            content = &entry;
-            break;
-        }
-        listedForOtherRelease = true;
-    }
+    const sAssetPackContent* content = FindEntry(pPack, pNormalizedReplaces, pRelease);
     if (!content) {
-        if (listedForOtherRelease) {
-            // The pack replaces this asset, but only for another
-            // release (e.g. a CF1-only sheet while CF2 runs). Say so
-            // once: silent fall-through here looks like a broken pack.
-            LogOnce("release:" + pPack.mId + ":" + pNormalizedReplaces + ":" + pRelease,
-                "Asset pack \"" + pPack.mManifest.mName + "\" replaces " + pNormalizedReplaces +
-                " only for another release; using stock assets for " + pRelease);
-        }
-        // Partial packs are the normal case (e.g. a soldier pack with no
-        // tile banks): not listing a target is not a problem, so stay
-        // silent and let resolution fall through to the next pack/base.
         return nullptr;
     }
 
@@ -853,17 +1060,59 @@ tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const 
         return nullptr;
     }
 
+    int scale = 1;
+    std::string file;
+    auto buffer = LoadEntrySheet(pPack, *content, pNormalizedReplaces, pAsset, pDesiredScale, &scale, &file);
+    if (!buffer)
+        return nullptr;
+    LogOnce("applied:" + pPack.mId + ":" + pNormalizedReplaces + ":" + file,
+        "Asset pack \"" + pPack.mManifest.mName + "\" provides " + pNormalizedReplaces +
+        " from " + file + " (scale " + std::to_string(scale) + ")");
+    if (pOutScale)
+        *pOutScale = scale;
+    return buffer;
+}
+
+const sAssetPackContent* cAssetPackManager::FindEntry(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
+                                                      const std::string& pRelease) {
+    bool listedForOtherRelease = false;
+    for (const auto& entry : pPack.mManifest.mContents) {
+        if (entry.mReplaces != pNormalizedReplaces)
+            continue;
+        if (ContentAppliesToRelease(entry, pRelease))
+            return &entry;
+        listedForOtherRelease = true;
+    }
+    if (listedForOtherRelease) {
+        // The pack replaces this asset, but only for another
+        // release (e.g. a CF1-only sheet while CF2 runs). Say so
+        // once: silent fall-through here looks like a broken pack.
+        LogOnce("release:" + pPack.mId + ":" + pNormalizedReplaces + ":" + pRelease,
+            "Asset pack \"" + pPack.mManifest.mName + "\" replaces " + pNormalizedReplaces +
+            " only for another release; using stock assets for " + pRelease);
+    }
+    // Partial packs are the normal case (e.g. a soldier pack with no
+    // tile banks): not listing a target is not a problem, so stay
+    // silent and let resolution fall through to the next pack/base.
+    return nullptr;
+}
+
+tSharedBuffer cAssetPackManager::LoadEntrySheet(const sAssetPack& pPack, const sAssetPackContent& pContent,
+                                                const std::string& pNormalizedReplaces, eAssetPackAsset pAsset,
+                                                int pDesiredScale, int* pOutScale, std::string* pOutFile) {
+    const bool sheetAsset = IsSheetAsset(pAsset);
+
     // Candidates in preference order: largest variant scale <= desired,
     // then smaller variants, then the 1x file. The first candidate that
-    // exists and validates wins; if none does, the base asset is used.
+    // exists and validates wins; if none does, the layer is skipped.
     std::vector<sAssetPackVariant> candidates;
-    for (const auto& variant : content->mVariants) {
+    for (const auto& variant : pContent.mVariants) {
         if (variant.mScale <= pDesiredScale)
             candidates.push_back(variant);
     }
     std::sort(candidates.begin(), candidates.end(),
         [](const sAssetPackVariant& a, const sAssetPackVariant& b) { return a.mScale > b.mScale; });
-    candidates.push_back({ 1, content->mFile });
+    candidates.push_back({ 1, pContent.mFile });
 
     for (const auto& candidate : candidates) {
         const std::string path = pPack.mFolder + candidate.mFile;
@@ -887,12 +1136,118 @@ tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const 
             continue;
         }
 
-        LogOnce("applied:" + keyBase,
-            "Asset pack \"" + pPack.mManifest.mName + "\" provides " + pNormalizedReplaces +
-            " from " + candidate.mFile + " (scale " + std::to_string(candidate.mScale) + ")");
         if (pOutScale)
             *pOutScale = candidate.mScale;
+        if (pOutFile)
+            *pOutFile = candidate.mFile;
         return buffer;
     }
     return nullptr;
+}
+
+tSharedBuffer cAssetPackManager::ResolveComposed(const std::string& pReplaces, eAssetPackAsset pAsset, int pDesiredScale,
+                                                 const std::string& pRelease, const std::string& pPlatform,
+                                                 const tSharedBuffer& pBaseSheet, int* pOutScale) {
+    if (pOutScale)
+        *pOutScale = 1;
+    if (mActivePackIds.empty() || !IsSheetAsset(pAsset))
+        return nullptr;
+    if (pDesiredScale != 1 && pDesiredScale != 2 && pDesiredScale != 4)
+        return nullptr;
+    if (!pBaseSheet || !AssetPack_ValidateSheet(pBaseSheet->data(), pBaseSheet->size(), pAsset, 1))
+        return nullptr;
+
+    EnsureRefreshed();
+    const std::string normalized = AssetPack_NormalizeAssetName(pReplaces);
+
+    // Canvas: the stock sheet at the desired scale. The tail keeps
+    // the stock tail's length; palette regions move within it.
+    const size_t basePixelArea = SheetPixelArea(pAsset, 1);
+    const size_t baseTailBytes = pBaseSheet->size() - basePixelArea;
+    auto canvas = std::make_shared<std::vector<std::uint8_t>>(
+        SheetPixelArea(pAsset, pDesiredScale) + baseTailBytes, 0);
+    UpscalePixels(*canvas, pDesiredScale, pBaseSheet->data(), pBaseSheet->size(), 1, pAsset);
+    CopyPaletteTail(*canvas, pDesiredScale, pBaseSheet->data(), pBaseSheet->size(), 1, pAsset);
+    // Preserve any non-palette tail bytes of the stock sheet.
+    if (pDesiredScale == 1) {
+        std::copy(pBaseSheet->begin() + basePixelArea, pBaseSheet->end(),
+                  canvas->begin() + basePixelArea);
+    }
+
+    bool supplied = false;
+    // Lowest priority first: higher packs overwrite per-sprite.
+    for (size_t index = mActivePackIds.size(); index-- > 0;) {
+        const std::string& id = mActivePackIds[index];
+        const sAssetPack* pack = FindPack(id);
+        if (!pack) {
+            LogOnce("missing-pack:" + id,
+                "Selected asset pack \"" + id + "\" was not found; skipping it");
+            continue;
+        }
+        if (!AssetPack_TargetMatches(pack->mManifest, pRelease, pPlatform)) {
+            LogOnce("target:" + id + ":" + pRelease + ":" + pPlatform,
+                "Asset pack \"" + pack->mManifest.mName + "\" does not target " +
+                pRelease + "/" + pPlatform + "; skipping it");
+            continue;
+        }
+        const sAssetPackContent* content = FindEntry(*pack, normalized, pRelease);
+        if (!content || content->mFile.empty())
+            continue;
+        if (content->mKind != "sprite_sheet") {
+            LogOnce("kind:" + pack->mId + ":" + normalized,
+                "Asset pack \"" + pack->mManifest.mName + "\" lists " + normalized +
+                " as " + content->mKind + " but the engine needs a sprite_sheet; skipping it");
+            continue;
+        }
+
+        int layerScale = 1;
+        std::string layerFile;
+        const auto sheet = LoadEntrySheet(*pack, *content, normalized, pAsset, pDesiredScale, &layerScale, &layerFile);
+        if (!sheet)
+            continue;
+
+        if (!content->IsPartial()) {
+            UpscalePixels(*canvas, pDesiredScale, sheet->data(), sheet->size(), layerScale, pAsset);
+            if (content->mPaletteMode == eAssetPackPaletteMode::Pack)
+                CopyPaletteTail(*canvas, pDesiredScale, sheet->data(), sheet->size(), layerScale, pAsset);
+            LogOnce("applied:" + pack->mId + ":" + normalized + ":" + layerFile,
+                "Asset pack \"" + pack->mManifest.mName + "\" provides " + normalized +
+                " from " + layerFile + " (scale " + std::to_string(layerScale) + ")");
+            supplied = true;
+            continue;
+        }
+
+        int copiedSprites = 0;
+        for (const int spriteIndex : content->mSprites) {
+            std::vector<sAssetPackSpriteRect> rects;
+            if (!mIo.mSpriteRects || !mIo.mSpriteRects(pAsset, spriteIndex, rects) || rects.empty()) {
+                LogOnce("sprite:" + pack->mId + ":" + normalized + ":" + std::to_string(spriteIndex),
+                    "Asset pack \"" + pack->mManifest.mName + "\" lists sprite " +
+                    std::to_string(spriteIndex) + " for " + normalized +
+                    " but the sprite table has no such sprite on this sheet; skipping it");
+                continue;
+            }
+            bool copied = false;
+            for (const auto& rect : rects)
+                copied = AssetPack_CopySpriteRect(*canvas, pDesiredScale, sheet->data(), sheet->size(),
+                                                  layerScale, pAsset, rect) || copied;
+            if (copied)
+                ++copiedSprites;
+        }
+        if (copiedSprites == 0)
+            continue;
+        if (content->mPaletteMode == eAssetPackPaletteMode::Pack)
+            CopyPaletteTail(*canvas, pDesiredScale, sheet->data(), sheet->size(), layerScale, pAsset);
+        LogOnce("applied-partial:" + pack->mId + ":" + normalized + ":" + layerFile,
+            "Asset pack \"" + pack->mManifest.mName + "\" provides " +
+            std::to_string(copiedSprites) + " sprites of " + normalized +
+            " from " + layerFile + " (scale " + std::to_string(layerScale) + ")");
+        supplied = true;
+    }
+
+    if (!supplied)
+        return nullptr;
+    if (pOutScale)
+        *pOutScale = pDesiredScale;
+    return canvas;
 }

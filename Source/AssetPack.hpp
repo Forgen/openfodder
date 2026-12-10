@@ -49,11 +49,32 @@ struct sAssetPackPaletteColor {
     std::uint8_t mBlue = 0;
 };
 
+// Which sheet tail (palette bytes) a composed sheet keeps. Pixels
+// are 4-bit indices into a bank stored in the tail, shared by every
+// sprite in the sheet, so a partial pack cannot bring its own
+// colours without re-tinting fall-through sprites: Base keeps the
+// tail already in the composed sheet (pack art renders through the
+// stock bank), Pack takes the pack sheet's tail.
+enum class eAssetPackPaletteMode {
+    Base,
+    Pack
+};
+
 struct sAssetPackContent {
     std::string mKind;          // "sprite_sheet" or "tile_bank"
     std::string mReplaces;      // base asset filename, normalized (lowercase, .dat)
     std::string mFile;          // 1x replacement file in the pack folder (empty = palette-only entry)
     std::vector<sAssetPackVariant> mVariants;
+    // Sprite indices this entry provides (partial entry). Empty =
+    // whole-sheet entry, the original behaviour. A partial entry
+    // copies only these sprites' rects over the sheet composed so
+    // far; every other sprite falls through to lower packs / stock.
+    std::vector<int> mSprites;
+    // Resolved at parse time: "palette": "base"|"pack" when declared,
+    // else Base for partial entries and Pack for whole-sheet entries.
+    eAssetPackPaletteMode mPaletteMode = eAssetPackPaletteMode::Pack;
+
+    bool IsPartial() const { return !mSprites.empty(); }
     // Releases this entry applies to ("cf1"/"cf2"); empty = every
     // release the pack targets. Two entries may share a "replaces"
     // target when their release sets are disjoint, so one pack folder
@@ -94,12 +115,33 @@ enum class eAssetPackAsset {
     SubTiles
 };
 
+// One sprite frame rectangle in 1x sheet pixels. The core does not
+// own the sprite tables; the engine supplies rects through
+// sAssetPackIo::mSpriteRects.
+struct sAssetPackSpriteRect {
+    int mX = 0;
+    int mY = 0;
+    int mWidth = 0;
+    int mHeight = 0;
+};
+
 struct sAssetPackIo {
     // Bare subdirectory names of pDir (not full paths); empty if none.
     std::function<std::vector<std::string>(const std::string& pDir)> mListSubdirectories;
     // File contents; nullptr or empty buffer when unreadable.
     std::function<tSharedBuffer(const std::string& pPath)> mReadFile;
     std::function<void(const std::string& pMessage)> mLog;
+    // Sprite count of the engine's table for a sheet asset, or -1
+    // when the table is not available yet (packs are scanned before
+    // a version/graphics exist; the range check is then deferred to
+    // composition time).
+    std::function<int(eAssetPackAsset pAsset)> mSpriteCount;
+    // Frame rects of one sprite on one sheet asset. Returns false
+    // when the sprite index is out of range or the sprite has no
+    // frames on that sheet (the PC table mixes army and copt
+    // sprites in one index space).
+    std::function<bool(eAssetPackAsset pAsset, int pSpriteIndex,
+                       std::vector<sAssetPackSpriteRect>& pOutRects)> mSpriteRects;
 };
 
 // Parse and validate a pack.json manifest. Malformed manifests are
@@ -128,6 +170,16 @@ bool AssetPack_ValidateTileBank(const std::uint8_t* pData, size_t pSize, eAssetP
 // when the bank is not one the sheet uses (manifests declaring such a
 // bank for any sheet are rejected; resolution also checks per-asset).
 int AssetPack_PaletteBankColourCount(eAssetPackAsset pAsset, int pBankStart);
+
+// Copy one sprite rect (1x pixels) from a packed 4bpp sheet into a
+// composed sheet buffer, nibble by nibble. Source and destination
+// scales are 1, 2 or 4 with destination >= source; lower-scale
+// source pixels are block-replicated. Rects partly outside either
+// sheet are clipped; a rect with no overlap copies nothing and
+// returns false. Row stride is 160*scale bytes on both PC sheets.
+bool AssetPack_CopySpriteRect(std::vector<std::uint8_t>& pDst, int pDstScale,
+                              const std::uint8_t* pSrc, size_t pSrcSize, int pSrcScale,
+                              eAssetPackAsset pAsset, const sAssetPackSpriteRect& pRect);
 
 // Lowercase asset-name normalization used for replaces matching: trims
 // padding, drops any directory part, and appends ".dat" when the name
@@ -174,6 +226,22 @@ public:
     tSharedBuffer Resolve(const std::string& pReplaces, eAssetPackAsset pAsset, int pDesiredScale,
                           const std::string& pRelease, const std::string& pPlatform, int* pOutScale = nullptr);
 
+    // Compose a sprite sheet from the stock sheet plus the active
+    // stack. Layers apply lowest-priority first over a canvas built
+    // from pBaseSheet (the 1x stock sheet) at pDesiredScale:
+    // a whole-sheet entry replaces the canvas pixels, a partial
+    // entry copies only its listed sprites' rects, and each entry's
+    // palette mode decides whether its sheet tail replaces the
+    // canvas tail. Each layer contributes its best variant at or
+    // below pDesiredScale, block-replicated up to the canvas scale.
+    // A layer whose sheet is missing or invalid is skipped (logged
+    // once) and composition continues. Returns nullptr when no pack
+    // supplies anything, so the caller uses the stock sheet
+    // untouched; pOutScale receives pDesiredScale on success.
+    tSharedBuffer ResolveComposed(const std::string& pReplaces, eAssetPackAsset pAsset, int pDesiredScale,
+                                  const std::string& pRelease, const std::string& pPlatform,
+                                  const tSharedBuffer& pBaseSheet, int* pOutScale = nullptr);
+
     // Resolve an exact palette for one bank of a sheet target.
     // Palette resolution is independent of sheet resolution: the
     // highest-priority active pack whose sprite_sheet entry for
@@ -191,6 +259,11 @@ public:
 
 private:
     void EnsureRefreshed();
+    // Range-check partial entries' sprite indices against the
+    // engine's sprite table when the table is available. A manifest
+    // naming a sprite the table does not have is rejected wholly,
+    // like other malformed manifests.
+    bool ValidateSpriteIndices(const sAssetPackManifest& pManifest, std::string& pError);
     void LogOnce(const std::string& pKey, const std::string& pMessage);
     // Debug note when packs below the winning one also carry an entry
     // for the same target (shadowed by priority order).
@@ -206,6 +279,17 @@ private:
     tSharedBuffer ResolveFromPack(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
                                   eAssetPackAsset pAsset, int pDesiredScale,
                                   const std::string& pRelease, int* pOutScale);
+    // The entry of pPack applying to pNormalizedReplaces under
+    // pRelease, or nullptr (logging once when the pack lists the
+    // target only for another release).
+    const sAssetPackContent* FindEntry(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
+                                       const std::string& pRelease);
+    // Load an entry's best sheet variant at or below pDesiredScale,
+    // validating it; missing/invalid candidates log once and fall
+    // through to the next candidate. nullptr when none loads.
+    tSharedBuffer LoadEntrySheet(const sAssetPack& pPack, const sAssetPackContent& pContent,
+                                 const std::string& pNormalizedReplaces, eAssetPackAsset pAsset,
+                                 int pDesiredScale, int* pOutScale, std::string* pOutFile);
 
     sAssetPackIo mIo;
     std::vector<std::string> mRoots;
