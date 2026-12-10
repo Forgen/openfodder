@@ -91,6 +91,26 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
     const auto packResolve = [&](const std::string& pFilename, eAssetPackAsset pAsset) {
         return mGame.AssetPacks().Resolve(pFilename, pAsset, 1, packRelease, packPlatform);
     };
+    // Exact pack palettes (#138 POC): after a sheet's palette loads
+    // from its tail, a pack-declared bank palette overrides it in
+    // both the sheet palette and the graphics palette. Palette
+    // resolution is independent of which pack supplied the sheet,
+    // so palette-only packs recolor stock sheets. With no palette
+    // declared this is a no-op and the stock palette stands.
+    const auto applyPackPalette = [&](sImage& pSheet, const std::string& pFilename,
+                                      eAssetPackAsset pAsset, int pBankStart, size_t pCount) {
+        sAssetPackPaletteColor colours[64];
+        size_t count = 0;
+        if (!mGame.AssetPacks().ResolvePalette(pFilename, pAsset, pBankStart,
+                packRelease, packPlatform, colours, count) || count != pCount)
+            return;
+        for (size_t i = 0; i < count; ++i) {
+            pSheet.mPalette[pBankStart + i].mRed = colours[i].mRed;
+            pSheet.mPalette[pBankStart + i].mGreen = colours[i].mGreen;
+            pSheet.mPalette[pBankStart + i].mBlue = colours[i].mBlue;
+        }
+        pSheet.CopyPalette(&mPalette[pBankStart], pCount, pBankStart);
+    };
 
     auto baseTiles = packResolve(pAssets.mBaseFilename, eAssetPackAsset::BaseTiles);
     if (!baseTiles || baseTiles->empty())
@@ -114,6 +134,8 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
 	mSpriteSheet_InGame2.LoadPalette(0xD2A0, 0x40, 0xB0);
 	mSpriteSheet_InGame2.CopyPalette(&mPalette[0x90], 0x10, 0x90);
 	mSpriteSheet_InGame2.CopyPalette(&mPalette[0xB0], 0x40, 0xB0);
+	applyPackPalette(mSpriteSheet_InGame2, helicopterSheet, eAssetPackAsset::CoptSheet, 0x90, 0x10);
+	applyPackPalette(mSpriteSheet_InGame2, helicopterSheet, eAssetPackAsset::CoptSheet, 0xB0, 0x40);
 
 	const std::string armySheet = EnsureExtension(pAssets.mArmySheet, ".dat");
 	auto armyData = packResolve(armySheet, eAssetPackAsset::ArmySheet);
@@ -121,6 +143,7 @@ bool cGraphics_PC::LoadMapGraphics(cResources& pResources, const cMapData&, cons
 		? armyData : pResources.fileGet(armySheet);
 	mSpriteSheet_InGame1.LoadPalette(0xD200, 0x10, 0xA0);
 	mSpriteSheet_InGame1.CopyPalette(&mPalette[0xA0], 0x10, 0xA0);
+	applyPackPalette(mSpriteSheet_InGame1, armySheet, eAssetPackAsset::ArmySheet, 0xA0, 0x10);
 	return true;
 }
 
