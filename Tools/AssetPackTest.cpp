@@ -104,6 +104,14 @@ tSharedBuffer ReadFile(const std::string& pPath) {
     return std::make_shared<std::vector<std::uint8_t>>(std::move(data));
 }
 
+bool LogContains(const std::string& pNeedle) {
+    for (const auto& line : gLog) {
+        if (line.find(pNeedle) != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
 cAssetPackManager MakeManager(const std::vector<std::string>& pRoots) {
     cAssetPackManager manager;
     sAssetPackIo io;
@@ -594,6 +602,79 @@ void TestPaletteResolution(const std::vector<std::uint8_t>& pArmy) {
     Check(paletteLogs == 1, "palette supply logged once");
 }
 
+void TestPerReleaseEntries(const std::vector<std::uint8_t>& pArmy) {
+    sAssetPackManifest manifest;
+    std::string error;
+    const std::string target = R"({ "releases": ["cf1", "cf2"], "platform": "pc-dos" })";
+    const std::string targetCf1 = R"({ "releases": ["cf1"], "platform": "pc-dos" })";
+
+    Check(AssetPack_ParseManifest(ManifestJson("shared", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy_cf1.dat", "releases": ["cf1"] },)"
+        R"( { "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy_cf2.dat", "releases": ["cf2"] }])"),
+        manifest, error), "disjoint per-release entries parse");
+    Check(manifest.mContents.size() == 2 && manifest.mContents[0].mReleases.size() == 1 &&
+        manifest.mContents[0].mReleases[0] == "cf1", "per-release entry records its release");
+    Check(!AssetPack_ParseManifest(ManifestJson("shared", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "a.dat", "releases": ["cf1", "cf2"] },)"
+        R"( { "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "b.dat", "releases": ["cf2"] }])"),
+        manifest, error), "overlapping per-release entries rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("shared", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "a.dat" },)"
+        R"( { "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "b.dat", "releases": ["cf2"] }])"),
+        manifest, error), "unscoped entry overlapping a per-release entry rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("shared", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "a.dat", "releases": ["cf3"] }])"),
+        manifest, error), "unknown content release rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("shared", targetCf1,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "a.dat", "releases": ["cf2"] }])"),
+        manifest, error), "content release outside pack target rejected");
+    Check(AssetPack_ParseManifest(ManifestJson("shared", target,
+        "[{ \"kind\": \"sprite_sheet\", \"replaces\": \"junarmy.dat\", \"palettes\": { \"160\": " +
+        PaletteListJson(16, "#FF0000") + " }, \"release_palettes\": { \"cf2\": { \"160\": " +
+        PaletteListJson(16, "#0000FF") + " } } }]"), manifest, error),
+        "release_palettes parse");
+    Check(manifest.mContents[0].mReleasePalettes.count("cf2") == 1, "release palette override recorded");
+    Check(!AssetPack_ParseManifest(ManifestJson("shared", target,
+        "[{ \"kind\": \"sprite_sheet\", \"replaces\": \"junarmy.dat\", \"release_palettes\": { \"cf3\": { \"160\": " +
+        PaletteListJson(16, "#0000FF") + " } } }]"), manifest, error),
+        "release_palettes with unknown release rejected");
+
+    // Resolution: one pack, different sheet per release; CF2 sheet is
+    // distinguishable by a flipped pixel byte (still structurally valid).
+    const std::string root = gRoot + "-shared";
+    const std::string packs = root + "/Packs/";
+    std::vector<std::uint8_t> armyCf2 = pArmy;
+    armyCf2[0] ^= 0x11;
+    WriteText(packs + "shared/pack.json", ManifestJson("shared", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy_cf1.dat", "releases": ["cf1"] },)"
+        R"( { "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy_cf2.dat", "releases": ["cf2"],)"
+        " \"palettes\": { \"160\": " + PaletteListJson(16, "#FF0000") + " },"
+        " \"release_palettes\": { \"cf2\": { \"160\": " + PaletteListJson(16, "#0000FF") + " } } },"
+        R"( { "kind": "sprite_sheet", "replaces": "desarmy.dat", "file": "desarmy.dat", "releases": ["cf1"] }])"));
+    WriteFile(packs + "shared/junarmy_cf1.dat", pArmy);
+    WriteFile(packs + "shared/junarmy_cf2.dat", armyCf2);
+    WriteFile(packs + "shared/desarmy.dat", pArmy);
+
+    auto manager = MakeManager({ root + "/" });
+    manager.Refresh();
+    manager.SetActivePacks({ "shared" });
+    const auto cf1Sheet = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos");
+    Check(cf1Sheet && (*cf1Sheet)[0] == pArmy[0], "cf1 resolves the cf1 entry sheet");
+    const auto cf2Sheet = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf2", "pc-dos");
+    Check(cf2Sheet && (*cf2Sheet)[0] == armyCf2[0], "cf2 resolves the cf2 entry sheet");
+    Check(!manager.Resolve("desarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf2", "pc-dos"),
+        "cf1-only entry falls through under cf2");
+    Check(LogContains("only for another release"), "release mismatch is logged once, not silent");
+
+    sAssetPackPaletteColor colours[64];
+    size_t count = 0;
+    Check(manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf2", "pc-dos", colours, count) &&
+        colours[0].mBlue == 63 && colours[0].mRed == 0,
+        "cf2 palette override wins under cf2");
+    Check(!manager.ResolvePalette("junarmy.dat", eAssetPackAsset::ArmySheet, 160, "cf1", "pc-dos", colours, count),
+        "cf2-scoped entry supplies no palette under cf1");
+}
+
 void TestStackListRoundTrip() {
     const auto stack = AssetPack_ParseStackList("junarmy-4x, desert-tiles,,junarmy-4x, ice-tiles ");
     Check(stack.size() == 3 && stack[0] == "junarmy-4x" && stack[1] == "desert-tiles" && stack[2] == "ice-tiles",
@@ -659,6 +740,7 @@ int main(int argc, char* argv[]) {
     TestLayering(army);
     TestPaletteParsing();
     TestPaletteResolution(army);
+    TestPerReleaseEntries(army);
     TestStackListRoundTrip();
     TestMultiRootPriority(army);
 

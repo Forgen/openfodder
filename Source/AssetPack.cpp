@@ -147,6 +147,10 @@ bool ParseHexColour(const std::string& pText, sAssetPackPaletteColor& pOut) {
 // sprite_sheet entry. Every bank must be a known PC sheet bank with
 // exactly the engine's colour count for it; anything else rejects
 // the manifest, consistent with the parser's strictness elsewhere.
+bool ParsePaletteBanks(const Json& pPalettes,
+                       std::map<int, std::vector<sAssetPackPaletteColor>>& pOut,
+                       std::string& pError);
+
 bool ParsePalettes(const Json& pEntry, sAssetPackContent& pOut, std::string& pError) {
     const auto palettes = pEntry.find("palettes");
     if (palettes == pEntry.end())
@@ -155,11 +159,84 @@ bool ParsePalettes(const Json& pEntry, sAssetPackContent& pOut, std::string& pEr
         pError = "\"palettes\" is only valid on sprite_sheet entries";
         return false;
     }
-    if (!palettes->is_object() || palettes->empty()) {
+    return ParsePaletteBanks(*palettes, pOut.mPalettes, pError);
+}
+
+bool ParseReleasePalettes(const Json& pEntry, sAssetPackContent& pOut, std::string& pError) {
+    const auto releasePalettes = pEntry.find("release_palettes");
+    if (releasePalettes == pEntry.end())
+        return true;
+    if (pOut.mKind != "sprite_sheet") {
+        pError = "\"release_palettes\" is only valid on sprite_sheet entries";
+        return false;
+    }
+    if (!releasePalettes->is_object() || releasePalettes->empty()) {
+        pError = "\"release_palettes\" is not a non-empty object";
+        return false;
+    }
+    for (const auto& item : releasePalettes->items()) {
+        const std::string release = ToLower(Trim(item.key()));
+        if (release != "cf1" && release != "cf2") {
+            pError = "\"release_palettes\" key \"" + item.key() + "\" is not a release (cf1/cf2)";
+            return false;
+        }
+        if (!ParsePaletteBanks(item.value(), pOut.mReleasePalettes[release], pError))
+            return false;
+    }
+    return true;
+}
+
+bool ParseContentReleases(const Json& pEntry, sAssetPackContent& pOut, std::string& pError) {
+    const auto releases = pEntry.find("releases");
+    if (releases == pEntry.end())
+        return true;
+    if (!releases->is_array() || releases->empty()) {
+        pError = "content \"releases\" is not a non-empty array";
+        return false;
+    }
+    for (const auto& release : *releases) {
+        if (!release.is_string()) {
+            pError = "content \"releases\" entry is not a string";
+            return false;
+        }
+        const std::string normalized = ToLower(Trim(release.get<std::string>()));
+        if (normalized != "cf1" && normalized != "cf2") {
+            pError = "unknown content release \"" + release.get<std::string>() + "\"";
+            return false;
+        }
+        if (std::find(pOut.mReleases.begin(), pOut.mReleases.end(), normalized) == pOut.mReleases.end())
+            pOut.mReleases.push_back(normalized);
+    }
+    return true;
+}
+
+bool ContentReleasesOverlap(const sAssetPackContent& pA, const sAssetPackContent& pB) {
+    // An empty release set means "every release the pack targets",
+    // which overlaps any other set.
+    if (pA.mReleases.empty() || pB.mReleases.empty())
+        return true;
+    for (const auto& release : pA.mReleases) {
+        if (std::find(pB.mReleases.begin(), pB.mReleases.end(), release) != pB.mReleases.end())
+            return true;
+    }
+    return false;
+}
+
+bool ContentAppliesToRelease(const sAssetPackContent& pContent, const std::string& pRelease) {
+    if (pContent.mReleases.empty())
+        return true;
+    const std::string release = ToLower(pRelease);
+    return std::find(pContent.mReleases.begin(), pContent.mReleases.end(), release) != pContent.mReleases.end();
+}
+
+bool ParsePaletteBanks(const Json& pPalettes,
+                       std::map<int, std::vector<sAssetPackPaletteColor>>& pOut,
+                       std::string& pError) {
+    if (!pPalettes.is_object() || pPalettes.empty()) {
         pError = "\"palettes\" is not a non-empty object";
         return false;
     }
-    for (const auto& item : palettes->items()) {
+    for (const auto& item : pPalettes.items()) {
         const std::string& key = item.key();
         const Json& colours = item.value();
         int bankStart = 0;
@@ -186,7 +263,7 @@ bool ParsePalettes(const Json& pEntry, sAssetPackContent& pOut, std::string& pEr
             }
             parsed.push_back(value);
         }
-        pOut.mPalettes[bankStart] = std::move(parsed);
+        pOut[bankStart] = std::move(parsed);
     }
     return true;
 }
@@ -214,6 +291,10 @@ bool ParseContent(const Json& pEntry, sAssetPackContent& pOut, std::string& pErr
 
     if (!ParsePalettes(pEntry, pOut, pError))
         return false;
+    if (!ParseReleasePalettes(pEntry, pOut, pError))
+        return false;
+    if (!ParseContentReleases(pEntry, pOut, pError))
+        return false;
 
     // "file" is required unless the entry is palette-only (palettes
     // with no sheet file recolor whatever sheet resolution supplies).
@@ -225,7 +306,7 @@ bool ParseContent(const Json& pEntry, sAssetPackContent& pOut, std::string& pErr
             pError = "\"file\" is not a plain filename: \"" + pOut.mFile + "\"";
             return false;
         }
-    } else if (pOut.mPalettes.empty()) {
+    } else if (pOut.mPalettes.empty() && pOut.mReleasePalettes.empty()) {
         pError = "missing \"file\" (only palette-only entries may omit it)";
         return false;
     }
@@ -395,9 +476,24 @@ bool AssetPack_ParseManifest(const std::string& pJsonText, sAssetPackManifest& p
         sAssetPackContent parsed;
         if (!ParseContent(entry, parsed, pError))
             return false;
+        for (const auto& release : parsed.mReleases) {
+            if (std::find(pOut.mReleases.begin(), pOut.mReleases.end(), release) == pOut.mReleases.end()) {
+                pError = "content entry for \"" + parsed.mReplaces + "\" targets release \"" + release +
+                    "\" which the pack target does not include";
+                return false;
+            }
+        }
+        for (const auto& releasePalette : parsed.mReleasePalettes) {
+            if (std::find(pOut.mReleases.begin(), pOut.mReleases.end(), releasePalette.first) == pOut.mReleases.end()) {
+                pError = "\"release_palettes\" for \"" + parsed.mReplaces + "\" targets release \"" +
+                    releasePalette.first + "\" which the pack target does not include";
+                return false;
+            }
+        }
         for (const auto& existing : pOut.mContents) {
-            if (existing.mReplaces == parsed.mReplaces) {
-                pError = "duplicate \"replaces\" entry for \"" + parsed.mReplaces + "\"";
+            if (existing.mReplaces == parsed.mReplaces && ContentReleasesOverlap(existing, parsed)) {
+                pError = "duplicate \"replaces\" entry for \"" + parsed.mReplaces +
+                    "\" (per-release entries must have disjoint \"releases\")";
                 return false;
             }
         }
@@ -614,7 +710,7 @@ tSharedBuffer cAssetPackManager::Resolve(const std::string& pReplaces, eAssetPac
                 pRelease + "/" + pPlatform + "; skipping it");
             continue;
         }
-        if (auto buffer = ResolveFromPack(*pack, normalized, pAsset, pDesiredScale, pOutScale)) {
+        if (auto buffer = ResolveFromPack(*pack, normalized, pAsset, pDesiredScale, pRelease, pOutScale)) {
             NoteShadowedEntries(index, normalized, pRelease, pPlatform);
             return buffer;
         }
@@ -645,15 +741,30 @@ bool cAssetPackManager::ResolvePalette(const std::string& pReplaces, eAssetPackA
         for (const auto& entry : pack->mManifest.mContents) {
             if (entry.mReplaces != normalized || entry.mKind != "sprite_sheet")
                 continue;
-            const auto bank = entry.mPalettes.find(pBankStart);
-            if (bank == entry.mPalettes.end())
+            if (!ContentAppliesToRelease(entry, pRelease))
+                continue;
+            // A per-release palette override wins over the entry's
+            // shared palette for the running release.
+            const std::vector<sAssetPackPaletteColor>* colours = nullptr;
+            const auto releaseBanks = entry.mReleasePalettes.find(ToLower(pRelease));
+            if (releaseBanks != entry.mReleasePalettes.end()) {
+                const auto bank = releaseBanks->second.find(pBankStart);
+                if (bank != releaseBanks->second.end())
+                    colours = &bank->second;
+            }
+            if (!colours) {
+                const auto bank = entry.mPalettes.find(pBankStart);
+                if (bank != entry.mPalettes.end())
+                    colours = &bank->second;
+            }
+            if (!colours)
                 continue;
             // Parse validation guarantees the count; re-check so a
             // hand-built manifest can never overrun the caller's bank.
-            if (static_cast<int>(bank->second.size()) != expected)
+            if (static_cast<int>(colours->size()) != expected)
                 continue;
             for (int i = 0; i < expected; ++i)
-                pOut[i] = bank->second[static_cast<size_t>(i)];
+                pOut[i] = (*colours)[static_cast<size_t>(i)];
             pOutCount = static_cast<size_t>(expected);
             LogOnce("palette:" + pack->mId + ":" + normalized + ":" + std::to_string(pBankStart),
                 "Asset pack \"" + pack->mManifest.mName + "\" provides palette bank " +
@@ -671,7 +782,7 @@ void cAssetPackManager::NoteShadowedEntries(size_t pWinnerIndex, const std::stri
         if (!pack || !AssetPack_TargetMatches(pack->mManifest, pRelease, pPlatform))
             continue;
         for (const auto& entry : pack->mManifest.mContents) {
-            if (entry.mReplaces == pNormalizedReplaces) {
+            if (entry.mReplaces == pNormalizedReplaces && ContentAppliesToRelease(entry, pRelease)) {
                 LogOnce("shadowed:" + pack->mId + ":" + pNormalizedReplaces,
                     "Asset pack \"" + pack->mManifest.mName + "\" also replaces " +
                     pNormalizedReplaces + " but a higher-priority pack supplies it");
@@ -682,15 +793,28 @@ void cAssetPackManager::NoteShadowedEntries(size_t pWinnerIndex, const std::stri
 }
 
 tSharedBuffer cAssetPackManager::ResolveFromPack(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
-                                                 eAssetPackAsset pAsset, int pDesiredScale, int* pOutScale) {
+                                                 eAssetPackAsset pAsset, int pDesiredScale,
+                                                 const std::string& pRelease, int* pOutScale) {
     const sAssetPackContent* content = nullptr;
+    bool listedForOtherRelease = false;
     for (const auto& entry : pPack.mManifest.mContents) {
-        if (entry.mReplaces == pNormalizedReplaces) {
+        if (entry.mReplaces != pNormalizedReplaces)
+            continue;
+        if (ContentAppliesToRelease(entry, pRelease)) {
             content = &entry;
             break;
         }
+        listedForOtherRelease = true;
     }
     if (!content) {
+        if (listedForOtherRelease) {
+            // The pack replaces this asset, but only for another
+            // release (e.g. a CF1-only sheet while CF2 runs). Say so
+            // once: silent fall-through here looks like a broken pack.
+            LogOnce("release:" + pPack.mId + ":" + pNormalizedReplaces + ":" + pRelease,
+                "Asset pack \"" + pPack.mManifest.mName + "\" replaces " + pNormalizedReplaces +
+                " only for another release; using stock assets for " + pRelease);
+        }
         // Partial packs are the normal case (e.g. a soldier pack with no
         // tile banks): not listing a target is not a problem, so stay
         // silent and let resolution fall through to the next pack/base.

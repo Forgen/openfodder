@@ -54,10 +54,19 @@ struct sAssetPackContent {
     std::string mReplaces;      // base asset filename, normalized (lowercase, .dat)
     std::string mFile;          // 1x replacement file in the pack folder (empty = palette-only entry)
     std::vector<sAssetPackVariant> mVariants;
+    // Releases this entry applies to ("cf1"/"cf2"); empty = every
+    // release the pack targets. Two entries may share a "replaces"
+    // target when their release sets are disjoint, so one pack folder
+    // can carry per-release sheets (CF1 and CF2 share sheet geometry
+    // and sprite tables but not art or palettes).
+    std::vector<std::string> mReleases;
     // Exact palettes by bank start index (e.g. 160 for the army sheet),
     // sprite_sheet entries only. A palette-only entry (no mFile)
     // recolors whatever sheet resolution supplies for mReplaces.
     std::map<int, std::vector<sAssetPackPaletteColor>> mPalettes;
+    // Per-release palette overrides, keyed by release then bank start;
+    // an override wins over mPalettes for that release.
+    std::map<std::string, std::map<int, std::vector<sAssetPackPaletteColor>>> mReleasePalettes;
 };
 
 struct sAssetPackManifest {
@@ -188,7 +197,8 @@ private:
     void NoteShadowedEntries(size_t pWinnerIndex, const std::string& pNormalizedReplaces,
                              const std::string& pRelease, const std::string& pPlatform);
     tSharedBuffer ResolveFromPack(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
-                                  eAssetPackAsset pAsset, int pDesiredScale, int* pOutScale);
+                                  eAssetPackAsset pAsset, int pDesiredScale,
+                                  const std::string& pRelease, int* pOutScale);
 
     sAssetPackIo mIo;
     std::vector<std::string> mRoots;
