@@ -257,6 +257,13 @@ public:
                         const std::string& pRelease, const std::string& pPlatform,
                         sAssetPackPaletteColor* pOut, size_t& pOutCount);
 
+    // One diagnostic line per map load when packs are active: what
+    // the stack supplied for this map, or that it supplied nothing
+    // (usually a terrain or release the active packs do not cover).
+    // Without it, a pack that simply does not cover the current
+    // terrain looks identical to a broken pack: stock art, no log.
+    void LogMapSummary(const std::vector<std::string>& pSupplied, const std::string& pArmySheet);
+
 private:
     void EnsureRefreshed();
     // Range-check partial entries' sprite indices against the
@@ -269,12 +276,6 @@ private:
     // for the same target (shadowed by priority order).
     void NoteShadowedEntries(size_t pWinnerIndex, const std::string& pNormalizedReplaces,
                              const std::string& pRelease, const std::string& pPlatform);
-    // One diagnostic line per map load when packs are active: what
-    // the stack supplied for this map, or that it supplied nothing
-    // (usually a terrain or release the active packs do not cover).
-    // Without it, a pack that simply does not cover the current
-    // terrain looks identical to a broken pack: stock art, no log.
-    void LogMapSummary(const std::vector<std::string>& pSupplied, const std::string& pArmySheet);
 
     tSharedBuffer ResolveFromPack(const sAssetPack& pPack, const std::string& pNormalizedReplaces,
                                   eAssetPackAsset pAsset, int pDesiredScale,
