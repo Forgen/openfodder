@@ -123,6 +123,49 @@ cAssetPackManager MakeManager(const std::vector<std::string>& pRoots) {
     return manager;
 }
 
+// Fake sprite table for composition tests: three 16x14 army sprites
+// side by side at the top of the sheet.
+cAssetPackManager MakeManagerWithSprites(const std::vector<std::string>& pRoots) {
+    cAssetPackManager manager;
+    sAssetPackIo io;
+    io.mListSubdirectories = ListSubdirectories;
+    io.mReadFile = ReadFile;
+    io.mLog = [](const std::string& pMessage) { gLog.push_back(pMessage); };
+    io.mSpriteCount = [](eAssetPackAsset pAsset) {
+        return pAsset == eAssetPackAsset::ArmySheet ? 3 : -1;
+    };
+    io.mSpriteRects = [](eAssetPackAsset pAsset, int pSpriteIndex,
+                         std::vector<sAssetPackSpriteRect>& pOutRects) {
+        if (pAsset != eAssetPackAsset::ArmySheet || pSpriteIndex < 0 || pSpriteIndex > 2)
+            return false;
+        pOutRects.push_back({ pSpriteIndex * 16, 0, 16, 14 });
+        return true;
+    };
+    manager.SetIo(io);
+    manager.SetRoots(pRoots);
+    return manager;
+}
+
+void FillRect(std::vector<std::uint8_t>& pSheet, int pX, int pY, int pWidth, int pHeight,
+              std::uint8_t pByte, int pScale = 1) {
+    const int stride = 160 * pScale;
+    for (int y = pY * pScale; y < (pY + pHeight) * pScale; ++y)
+        for (int x = pX * pScale / 2; x < (pX + pWidth) * pScale / 2; ++x)
+            pSheet[static_cast<size_t>(y) * stride + x] = pByte;
+}
+
+bool RectEquals(const std::vector<std::uint8_t>& pA, const std::vector<std::uint8_t>& pB,
+                int pX, int pY, int pWidth, int pHeight, int pScale = 1) {
+    const int stride = 160 * pScale;
+    for (int y = pY * pScale; y < (pY + pHeight) * pScale; ++y)
+        for (int x = pX * pScale / 2; x < (pX + pWidth) * pScale / 2; ++x) {
+            const size_t offset = static_cast<size_t>(y) * stride + x;
+            if (pA[offset] != pB[offset])
+                return false;
+        }
+    return true;
+}
+
 // A structurally valid scale-S army sheet: S*S pixel areas of filler
 // plus the real sheet's tail (palette bytes stay in 6-bit range).
 std::vector<std::uint8_t> SynthesizeSheet(const std::vector<std::uint8_t>& pRealSheet, int pScale) {
@@ -675,6 +718,207 @@ void TestPerReleaseEntries(const std::vector<std::uint8_t>& pArmy) {
         "cf2-scoped entry supplies no palette under cf1");
 }
 
+void TestPartialParsing() {
+    sAssetPackManifest manifest;
+    std::string error;
+    const std::string target = R"({ "releases": ["cf1", "cf2"], "platform": "pc-dos" })";
+
+    Check(AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [0, 2] }])"),
+        manifest, error), "partial entry parses");
+    Check(manifest.mContents[0].IsPartial() && manifest.mContents[0].mSprites.size() == 2,
+        "partial entry records sprites");
+    Check(manifest.mContents[0].mPaletteMode == eAssetPackPaletteMode::Base,
+        "partial entry defaults to base palette");
+    Check(AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat" }])"),
+        manifest, error) && manifest.mContents[0].mPaletteMode == eAssetPackPaletteMode::Pack,
+        "whole-sheet entry defaults to pack palette");
+    Check(AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [1], "palette": "pack" }])"),
+        manifest, error) && manifest.mContents[0].mPaletteMode == eAssetPackPaletteMode::Pack,
+        "explicit pack palette on partial entry");
+    Check(!AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [] }])"),
+        manifest, error), "empty sprites rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [1, 1] }])"),
+        manifest, error), "duplicate sprite index rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [-1] }])"),
+        manifest, error), "negative sprite index rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": ["0"] }])"),
+        manifest, error), "non-integer sprite index rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "tile_bank", "replaces": "junbase.dat", "file": "junbase.dat", "sprites": [0] }])"),
+        manifest, error), "sprites on tile_bank rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "sprites": [0] }])"),
+        manifest, error), "sprites without file rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "palette": "stock" }])"),
+        manifest, error), "unknown palette mode rejected");
+    Check(!AssetPack_ParseManifest(ManifestJson("part", target,
+        R"([{ "kind": "tile_bank", "replaces": "junbase.dat", "file": "junbase.dat", "palette": "base" }])"),
+        manifest, error), "palette mode on tile_bank rejected");
+}
+
+void TestPartialComposition(const std::vector<std::uint8_t>& pArmy) {
+    const std::string root = gRoot + "-partial";
+    const std::string packs = root + "/Packs/";
+    const std::string target = R"({ "releases": ["cf1", "cf2"], "platform": "pc-dos" })";
+    const size_t pixelArea = 0xD200;
+
+    auto base = std::make_shared<std::vector<std::uint8_t>>(pArmy);
+
+    // Pack sheet: distinct fills per sprite rect, distinct tail.
+    auto packSheet = pArmy;
+    FillRect(packSheet, 0, 0, 16, 14, 0x55);
+    FillRect(packSheet, 16, 0, 16, 14, 0x66);
+    FillRect(packSheet, 32, 0, 16, 14, 0x77);
+    packSheet[pixelArea] = 0x2A;
+
+    WriteText(packs + "partial0/pack.json", ManifestJson("partial0", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [0] }])"));
+    WriteFile(packs + "partial0/junarmy.dat", packSheet);
+    WriteText(packs + "partial0pack/pack.json", ManifestJson("partial0pack", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [0], "palette": "pack" }])"));
+    WriteFile(packs + "partial0pack/junarmy.dat", packSheet);
+    WriteText(packs + "partial1/pack.json", ManifestJson("partial1", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [1] }])"));
+    auto packSheet1 = pArmy;
+    FillRect(packSheet1, 16, 0, 16, 14, 0x99);
+    WriteFile(packs + "partial1/junarmy.dat", packSheet1);
+
+    // Whole-sheet pack: every pixel byte 0x33, own tail.
+    auto wholeSheet = pArmy;
+    std::fill(wholeSheet.begin(), wholeSheet.begin() + pixelArea, 0x33);
+    wholeSheet[pixelArea] = 0x11;
+    WriteText(packs + "whole/pack.json", ManifestJson("whole", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat" }])"));
+    WriteFile(packs + "whole/junarmy.dat", wholeSheet);
+
+    // Per-release partial: CF2 only.
+    WriteText(packs + "cf2partial/pack.json", ManifestJson("cf2partial", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [2], "releases": ["cf2"] }])"));
+    WriteFile(packs + "cf2partial/junarmy.dat", packSheet);
+
+    // Partial pack whose sheet file is missing.
+    WriteText(packs + "ghost/pack.json", ManifestJson("ghost", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [0] }])"));
+
+    // Out-of-range sprite index (fake table has 3 sprites).
+    WriteText(packs + "outofrange/pack.json", ManifestJson("outofrange", target,
+        R"([{ "kind": "sprite_sheet", "replaces": "junarmy.dat", "file": "junarmy.dat", "sprites": [7] }])"));
+    WriteFile(packs + "outofrange/junarmy.dat", packSheet);
+
+    auto manager = MakeManagerWithSprites({ root + "/" });
+    gLog.clear();
+    manager.Refresh();
+    Check(manager.FindPack("outofrange") == nullptr, "out-of-range sprite index rejects the pack");
+    Check(LogContains("outside the sprite table"), "out-of-range rejection is logged");
+    Check(manager.Packs().size() == 6, "valid partial packs discovered");
+
+    int scale = 0;
+    manager.SetActivePacks({ "partial0" });
+    auto composed = manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", base, &scale);
+    Check(composed && composed->size() == pArmy.size() && scale == 1, "partial composition returns a sheet");
+    Check(composed && RectEquals(*composed, packSheet, 0, 0, 16, 14), "listed sprite copied from pack");
+    Check(composed && RectEquals(*composed, pArmy, 16, 0, 16, 14), "unlisted sprite 1 stays stock");
+    Check(composed && RectEquals(*composed, pArmy, 32, 0, 16, 14), "unlisted sprite 2 stays stock");
+    Check(composed && (*composed)[pixelArea] == pArmy[pixelArea], "base palette mode keeps stock tail");
+    Check(LogContains("provides 1 sprites of junarmy.dat"), "partial supply is logged");
+
+    manager.SetActivePacks({ "partial0pack" });
+    composed = manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", base);
+    Check(composed && (*composed)[pixelArea] == 0x2A, "pack palette mode takes pack tail");
+
+    // Partial over whole-sheet: whole supplies the base, partial wins its sprite.
+    manager.SetActivePacks({ "partial1", "whole" });
+    composed = manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", base);
+    Check(composed && RectEquals(*composed, packSheet1, 16, 0, 16, 14), "partial over whole: listed sprite from partial");
+    Check(composed && RectEquals(*composed, wholeSheet, 0, 0, 16, 14), "partial over whole: rest from whole-sheet pack");
+    Check(composed && (*composed)[pixelArea] == 0x11, "partial over whole: whole pack tail stands (base mode)");
+
+    // Whole-sheet over partial resets everything below it.
+    manager.SetActivePacks({ "whole", "partial1" });
+    composed = manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", base);
+    Check(composed && RectEquals(*composed, wholeSheet, 16, 0, 16, 14), "whole over partial resets listed sprite");
+
+    // Two partials compose per-sprite by priority.
+    manager.SetActivePacks({ "partial1", "partial0" });
+    composed = manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", base);
+    Check(composed && RectEquals(*composed, packSheet, 0, 0, 16, 14), "two partials: sprite 0 from lower pack");
+    Check(composed && RectEquals(*composed, packSheet1, 16, 0, 16, 14), "two partials: sprite 1 from higher pack");
+
+    // Missing sheet in the top pack falls through to the lower layer.
+    manager.SetActivePacks({ "ghost", "partial0" });
+    composed = manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", base);
+    Check(composed && RectEquals(*composed, packSheet, 0, 0, 16, 14), "missing top sheet falls through to lower partial");
+
+    // Per-release partial entry.
+    manager.SetActivePacks({ "cf2partial" });
+    Check(!manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", base),
+        "cf2-only partial supplies nothing under cf1");
+    composed = manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf2", "pc-dos", base);
+    Check(composed && RectEquals(*composed, packSheet, 32, 0, 16, 14), "cf2-only partial composes under cf2");
+
+    // Whole-sheet composition matches plain Resolve byte-for-byte.
+    manager.SetActivePacks({ "whole" });
+    const auto resolved = manager.Resolve("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos");
+    composed = manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", base);
+    Check(resolved && composed && *resolved == *composed, "whole-sheet composition equals Resolve");
+
+    // No packs active / invalid base: nullptr, stock untouched.
+    manager.SetActivePacks({});
+    Check(!manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", base),
+        "no active packs compose to nullptr");
+    manager.SetActivePacks({ "partial0" });
+    auto badBase = std::make_shared<std::vector<std::uint8_t>>(100, 0x00);
+    Check(!manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 1, "cf1", "pc-dos", badBase),
+        "invalid base sheet composes to nullptr");
+
+    // Scale 2: 1x partial block-replicates over the upscaled stock canvas.
+    composed = manager.ResolveComposed("junarmy.dat", eAssetPackAsset::ArmySheet, 2, "cf1", "pc-dos", base, &scale);
+    Check(composed && composed->size() == pixelArea * 4 + (pArmy.size() - pixelArea) && scale == 2,
+        "scale-2 composition size and scale");
+    Check(composed && RectEquals(*composed, packSheet, 0, 0, 16, 14, 2) == false,
+        "scale-2 rect differs from 1x layout (sanity)");
+    // Sprite 0 at 2x: every 2x2 block equals the pack's 1x byte 0x55.
+    bool blocksOk = composed != nullptr;
+    if (composed) {
+        for (int y = 0; y < 28 && blocksOk; ++y)
+            for (int x = 0; x < 16 && blocksOk; ++x)
+                blocksOk = (*composed)[static_cast<size_t>(y) * 320 + x] == 0x55;
+    }
+    Check(blocksOk, "scale-2 partial rect block-replicated from 1x pack sheet");
+    // Unlisted sprite 1 at 2x equals the block-upscaled stock rect.
+    bool stockOk = composed != nullptr;
+    if (composed) {
+        for (int y = 0; y < 28 && stockOk; ++y)
+            for (int x = 0; x < 16 && stockOk; ++x) {
+                const std::uint8_t srcByte = pArmy[static_cast<size_t>(y / 2) * 160 + 8 + x / 2];
+                const std::uint8_t nibble = (x % 2 == 0) ? (srcByte >> 4) : (srcByte & 0x0F);
+                stockOk = (*composed)[static_cast<size_t>(y) * 320 + 16 + x] ==
+                    static_cast<std::uint8_t>((nibble << 4) | nibble);
+            }
+    }
+    Check(stockOk, "scale-2 unlisted sprite is upscaled stock");
+
+    // Direct rect copy: odd x offset exercises nibble alignment.
+    auto dst = pArmy;
+    auto src = pArmy;
+    FillRect(src, 2, 0, 16, 14, 0xAB);
+    Check(AssetPack_CopySpriteRect(dst, 1, src.data(), src.size(), 1, eAssetPackAsset::ArmySheet, { 3, 0, 14, 14 }),
+        "odd-x rect copy reports success");
+    Check(dst[0] == pArmy[0] && dst[1] == static_cast<std::uint8_t>((pArmy[1] & 0xF0) | 0x0B) &&
+        dst[8] == static_cast<std::uint8_t>(0xA0 | (pArmy[8] & 0x0F)),
+        "odd-x rect copy writes nibbles at the right offset");
+    Check(!AssetPack_CopySpriteRect(dst, 1, src.data(), src.size(), 1, eAssetPackAsset::ArmySheet, { 400, 0, 16, 14 }),
+        "fully out-of-sheet rect copies nothing");
+}
+
 void TestStackListRoundTrip() {
     const auto stack = AssetPack_ParseStackList("junarmy-4x, desert-tiles,,junarmy-4x, ice-tiles ");
     Check(stack.size() == 3 && stack[0] == "junarmy-4x" && stack[1] == "desert-tiles" && stack[2] == "ice-tiles",
@@ -741,6 +985,8 @@ int main(int argc, char* argv[]) {
     TestPaletteParsing();
     TestPaletteResolution(army);
     TestPerReleaseEntries(army);
+    TestPartialParsing();
+    TestPartialComposition(army);
     TestStackListRoundTrip();
     TestMultiRootPriority(army);
 
