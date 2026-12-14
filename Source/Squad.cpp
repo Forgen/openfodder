@@ -224,6 +224,44 @@ loc_2ABF8:;
     mSquad_Walk_Target_Steps[pSquadNumber] = 8;
 }
 
+// Direct-move prototype: issue a walk target a fixed lookahead ahead of the
+// squad leader in the held direction, reusing the normal breadcrumb trail so
+// followers, terrain, and animation behave exactly as for a click order.
+// A zero direction targets the leader's own position, which stops the leader
+// and lets followers regroup on him.
+void cFodder::Squad_Direct_Target_Set(int16 pDirX, int16 pDirY) {
+    if (mSquad_Selected < 0 || mSquad_Selected >= NETWORK_MAX_SQUADS)
+        return;
+    if (mSquad_Leader == INVALID_SPRITE_PTR || mSquad_Leader == 0)
+        return;
+    if (mSquad_Leader->mInVehicle)
+        return;
+
+    constexpr int16 lookahead = 56;
+    constexpr int16 lookaheadDiagonal = 40; // 56 / sqrt(2), rounded
+    const int16 step = (pDirX && pDirY) ? lookaheadDiagonal : lookahead;
+
+    int16 targetX = mSquad_Leader->mPosX + pDirX * step;
+    int16 targetY = mSquad_Leader->mPosY + pDirY * step;
+    if (targetX < 0)
+        targetX = 0;
+    if (targetY < 3)
+        targetY = 3;
+
+    // Force a rebuild instead of appending to the click queue, and clear the
+    // remembered last target so it is not inserted as an intermediate
+    // breadcrumb (that memory is global, not per-squad).
+    mSquad_Walk_Target_Steps[mSquad_Selected] = 0;
+    mSquad_WalkTargetX = 0;
+    mSquad_WalkTargetY = 0;
+
+    // Direct movement cancels any pending join order for this squad, the
+    // same as a click order does in Mouse_Inputs_Check.
+    mSquad_Join_TargetSquad[mSquad_Selected] = -1;
+
+    Squad_Walk_Target_Set(targetX, targetY, mSquad_Selected, mSquad_Leader->mPosX);
+}
+
 int16 cFodder::Squad_Members_Find_In_Region(sSprite* pSprite, int16 pData8, int16 pDataC, int16 pData10, int16 pData14) {
     int16 Data4;
 

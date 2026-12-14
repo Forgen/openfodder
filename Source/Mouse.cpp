@@ -27,6 +27,13 @@ const int16 MOUSE_POSITION_Y_ADJUST = 4;
 
 void cFodder::Mouse_Setup() {
 
+    mDirectMoveKeysHeld = 0;
+    mDirectMoveActive = false;
+    mDirectMoveSuppressed = false;
+    mDirectMoveDirX = 0;
+    mDirectMoveDirY = 0;
+    mDirectMoveReissueTicks = 0;
+
     mMouseMotion.ClearRelative();
     mMouse_EventLastButtonsPressed = 0;
     mGamepadMouseButtons = 0;
@@ -400,6 +407,80 @@ void cFodder::Mouse_UpdateCursor() {
         mMouseX_Offset = 0;
         mMouseY_Offset = 0;
     }
+}
+
+// Direct-move prototype: WASD / arrow keys (and therefore the gamepad
+// D-pad) steer the selected squad with a rolling walk target ahead of the
+// leader, while the mouse keeps aiming and firing exactly as before.
+// Runs on the input interrupt, before Mouse_Inputs_Check, so movement
+// continues while fire is held. Gated off for network and demo
+// record/playback: neither format carries a move vector yet, so direct
+// movement would desync them.
+void cFodder::DirectMove_Handle() {
+    const int8 dirX = static_cast<int8>(
+        ((mDirectMoveKeysHeld & (eDirectKey_D | eDirectKey_Right)) ? 1 : 0) -
+        ((mDirectMoveKeysHeld & (eDirectKey_A | eDirectKey_Left)) ? 1 : 0));
+    const int8 dirY = static_cast<int8>(
+        ((mDirectMoveKeysHeld & (eDirectKey_S | eDirectKey_Down)) ? 1 : 0) -
+        ((mDirectMoveKeysHeld & (eDirectKey_W | eDirectKey_Up)) ? 1 : 0));
+
+    if (!mDirectMoveKeysHeld)
+        mDirectMoveSuppressed = false;
+
+    const bool eligible =
+        mPhase_In_Progress && !mPhase_Paused && !mPhase_ShowMapOverview &&
+        !mSettingsOverlayActive &&
+        mSquad_Selected >= 0 && mSquad_Selected < NETWORK_MAX_SQUADS &&
+        !mSquad_CurrentVehicle &&
+        mSquad_Leader != INVALID_SPRITE_PTR && mSquad_Leader != 0 &&
+        !mSquad_Leader->mInVehicle &&
+        !mStartParams->mNetworkEnabled &&
+        !mParams->mDemoPlayback && !mParams->mDemoRecord;
+    if (!eligible) {
+        mDirectMoveActive = false;
+        return;
+    }
+
+    // A left click issues a classic order (move, sidebar, vehicle); it wins
+    // over held move keys until they are all released.
+    if (mButtonPressLeft) {
+        if (dirX || dirY)
+            mDirectMoveSuppressed = true;
+        mDirectMoveActive = false;
+        return;
+    }
+    if (mDirectMoveSuppressed)
+        return;
+
+    if (!dirX && !dirY) {
+        if (mDirectMoveActive) {
+            // Released: stop the leader, followers regroup on him.
+            Squad_Direct_Target_Set(0, 0);
+            mDirectMoveActive = false;
+            mDirectMoveDirX = 0;
+            mDirectMoveDirY = 0;
+        }
+        return;
+    }
+
+    const bool directionChanged =
+        !mDirectMoveActive || dirX != mDirectMoveDirX || dirY != mDirectMoveDirY;
+    if (mDirectMoveReissueTicks > 0)
+        --mDirectMoveReissueTicks;
+    // Reissue early if the leader is about to reach the rolling target, so
+    // he never stalls waiting for the cadence. Reissuing every interrupt
+    // would reset follower cooldowns/animation state in
+    // Squad_Walk_Target_Set, hence the cadence (~4 engine ticks).
+    const bool nearTarget =
+        std::abs(mSquad_Leader->mPosX - mSquad_WalkTargetX) < 20 &&
+        std::abs(mSquad_Leader->mPosY - mSquad_WalkTargetY) < 20;
+    if (directionChanged || mDirectMoveReissueTicks == 0 || nearTarget) {
+        Squad_Direct_Target_Set(dirX, dirY);
+        mDirectMoveReissueTicks = 12;
+    }
+    mDirectMoveActive = true;
+    mDirectMoveDirX = dirX;
+    mDirectMoveDirY = dirY;
 }
 
 void cFodder::Mouse_Inputs_Check() {
