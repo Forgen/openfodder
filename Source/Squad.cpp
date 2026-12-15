@@ -237,9 +237,34 @@ void cFodder::Squad_Direct_Target_Set(int16 pDirX, int16 pDirY) {
     if (mSquad_Leader->mInVehicle)
         return;
 
-    constexpr int16 lookahead = 56;
-    constexpr int16 lookaheadDiagonal = 40; // 56 / sqrt(2), rounded
-    const int16 step = (pDirX && pDirY) ? lookaheadDiagonal : lookahead;
+    // 56px lookahead (40 diagonal, 56 / sqrt(2)). If that point is inside
+    // a solid obstacle, step down so the leader hugs the wall instead of
+    // pathing into it and sticking while followers pile up. The midpoint
+    // is checked too, so a thin wall does not leave the target walkable
+    // on the far side. Open ground always takes the full 56.
+    constexpr int16 stepsCardinal[] = {56, 40, 28, 16};
+    constexpr int16 stepsDiagonal[] = {40, 28, 20, 11};
+    const int16* steps = (pDirX && pDirY) ? stepsDiagonal : stepsCardinal;
+    int16 step = steps[3];
+    if (pDirX || pDirY) {
+        for (int i = 0; i < 4; ++i) {
+            const int16 candidateX = mSquad_Leader->mPosX + pDirX * steps[i];
+            const int16 candidateY = mSquad_Leader->mPosY + pDirY * steps[i];
+            const int16 midX = mSquad_Leader->mPosX + pDirX * (steps[i] / 2);
+            const int16 midY = mSquad_Leader->mPosY + pDirY * (steps[i] / 2);
+            if (candidateX < 0 || candidateY < 0 || midX < 0 || midY < 0)
+                continue;
+            if (Map_Terrain_Get(static_cast<unsigned>(candidateX),
+                                static_cast<unsigned>(candidateY)) ==
+                    eTerrainFeature_SolidObstacle ||
+                Map_Terrain_Get(static_cast<unsigned>(midX),
+                                static_cast<unsigned>(midY)) ==
+                    eTerrainFeature_SolidObstacle)
+                continue;
+            step = steps[i];
+            break;
+        }
+    }
 
     int16 targetX = mSquad_Leader->mPosX + pDirX * step;
     int16 targetY = mSquad_Leader->mPosY + pDirY * step;
@@ -260,6 +285,111 @@ void cFodder::Squad_Direct_Target_Set(int16 pDirX, int16 pDirY) {
     mSquad_Join_TargetSquad[mSquad_Selected] = -1;
 
     Squad_Walk_Target_Set(targetX, targetY, mSquad_Selected, mSquad_Leader->mPosX);
+}
+
+// Direct-mode interact (E): exit the current vehicle, or walk to the
+// nearest enterable vehicle / joinable squad within reach, whichever is
+// closer. Mirrors the click paths (Squad_Assign_Target_From_Mouse for
+// vehicles, Squad_Member_Click_Check for joins) without needing the mouse
+// over the target. Returns true if an order was issued.
+bool cFodder::Squad_Direct_Interact() {
+    if (mSquad_Selected < 0 || mSquad_Selected >= NETWORK_MAX_SQUADS)
+        return false;
+    if (mSquad_Leader == INVALID_SPRITE_PTR || mSquad_Leader == 0)
+        return false;
+
+    if (Vehicle_GetSelectedSquadVehicle())
+        return Vehicle_Exit_Current() < 0;
+    if (mSquad_Leader->mInVehicle)
+        return false;
+
+    constexpr int32 reach = 72;
+    const int32 leaderX = mSquad_Leader->mPosX;
+    const int32 leaderY = mSquad_Leader->mPosY;
+    auto distanceSq = [leaderX, leaderY](int32 pX, int32 pY) {
+        const int32 dx = pX - leaderX;
+        const int32 dy = pY - leaderY;
+        return dx * dx + dy * dy;
+    };
+
+    // Nearest enabled, unoccupied human vehicle.
+    sSprite* nearestVehicle = 0;
+    int32 nearestVehicleDist = reach * reach;
+    for (sSprite* vehicle : mSprites_HumanVehicles) {
+        if (!Sprite_IsActiveSpritePointer(vehicle))
+            continue;
+        if (!vehicle->mVehicleEnabled || vehicle->mHeight)
+            continue;
+        bool occupied = false;
+        for (auto& soldier : mGame_Data.mSoldiers_Allocated) {
+            if (Sprite_IsActiveSpritePointer(soldier.mSprite) &&
+                soldier.mSprite->mCurrentVehicle == vehicle) {
+                occupied = true;
+                break;
+            }
+        }
+        if (occupied)
+            continue;
+        const int32 dist = distanceSq(vehicle->mPosX + 0x10, vehicle->mPosY - 9);
+        if (dist < nearestVehicleDist) {
+            nearestVehicleDist = dist;
+            nearestVehicle = vehicle;
+        }
+    }
+
+    // Nearest troop from another friendly squad we could join.
+    sSprite* nearestTroop = 0;
+    int32 nearestTroopDist = reach * reach;
+    for (auto& soldier : mGame_Data.mSoldiers_Allocated) {
+        sSprite* troop = soldier.mSprite;
+        if (!Sprite_IsActiveSpritePointer(troop))
+            continue;
+        if (troop->field_32 == mSquad_Selected || troop->field_32 < 0 ||
+            troop->field_32 >= NETWORK_MAX_SQUADS)
+            continue;
+        if (troop->mInVehicle)
+            continue;
+        if (mSquads_TroopCount[troop->field_32] +
+                mSquads_TroopCount[mSquad_Selected] > 8)
+            continue;
+        if (Sprite_AreHostile(mSquad_Leader, troop))
+            continue;
+        const int32 dist = distanceSq(troop->mPosX, troop->mPosY);
+        if (dist < nearestTroopDist) {
+            nearestTroopDist = dist;
+            nearestTroop = troop;
+        }
+    }
+
+    if (!nearestVehicle && !nearestTroop)
+        return false;
+
+    // Force a walk-target rebuild, as in Squad_Direct_Target_Set.
+    mSquad_Walk_Target_Steps[mSquad_Selected] = 0;
+    mSquad_WalkTargetX = 0;
+    mSquad_WalkTargetY = 0;
+
+    if (nearestVehicle &&
+        (!nearestTroop || nearestVehicleDist <= nearestTroopDist)) {
+        mSquad_Join_TargetSquad[mSquad_Selected] = -1;
+        sSprite** squad = mSquads[mSquad_Selected];
+        for (int16 i = 0; i < 9 && squad[i] != INVALID_SPRITE_PTR &&
+                        squad[i] != 0; ++i) {
+            if (!squad[i]->mInVehicle)
+                squad[i]->mVehicleWalkTarget = nearestVehicle;
+        }
+        Squad_Walk_Target_Set(nearestVehicle->mPosX, nearestVehicle->mPosY,
+                              mSquad_Selected, mSquad_Leader->mPosX);
+        return true;
+    }
+
+    mSquad_Join_TargetSprite[mSquad_Selected] = nearestTroop;
+    mSquad_Join_TargetSquad[mSquad_Selected] =
+        static_cast<int8>(nearestTroop->field_32);
+    Squad_Walk_Target_Reset(nearestTroop->field_32);
+    Squad_Walk_Target_Set(nearestTroop->mPosX, nearestTroop->mPosY,
+                          mSquad_Selected, mSquad_Leader->mPosX);
+    return true;
 }
 
 int16 cFodder::Squad_Members_Find_In_Region(sSprite* pSprite, int16 pData8, int16 pDataC, int16 pData10, int16 pData14) {

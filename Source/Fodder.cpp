@@ -2103,6 +2103,7 @@ void cFodder::eventProcess(const cEvent &pEvent)
             mDirectMoveKeysHeld = 0;
             mDirectMoveActive = false;
             mDirectMoveSuppressed = false;
+            mDirectInteractQueued = false;
         }
         break;
 
@@ -2221,6 +2222,11 @@ void cFodder::keyProcess(uint8 pKeyCode, bool pPressed, bool pFromGamepad)
             else
                 mDirectMoveKeysHeld &= ~directKey;
         }
+        // E = direct-mode interact (enter/exit vehicle, join squad).
+        // Queued here, consumed by DirectMove_Handle so it inherits the
+        // same mission/network/demo gating as direct movement.
+        if (pPressed && !pFromGamepad && pKeyCode == SDL_SCANCODE_E)
+            mDirectInteractQueued = true;
     }
 
     if (mRecruit_Screen_Active && !mSettingsOverlayActive && pPressed)
