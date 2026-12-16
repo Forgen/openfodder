@@ -266,12 +266,25 @@ void cFodder::Squad_Direct_Target_Set(int16 pDirX, int16 pDirY) {
         }
     }
 
-    int16 targetX = mSquad_Leader->mPosX + pDirX * step;
-    int16 targetY = mSquad_Leader->mPosY + pDirY * step;
-    if (targetX < 0)
-        targetX = 0;
-    if (targetY < 3)
-        targetY = 3;
+    int32 targetX = mSquad_Leader->mPosX + pDirX * step;
+    int32 targetY = mSquad_Leader->mPosY + pDirY * step;
+    // Keep the rolling target inside the map: unlike a click, it is not
+    // bounded by the camera, and Sprite_Reached_MapEdge does not stop a
+    // walking soldier at the bottom/right edges. Bounds match that
+    // function's edge tests (left/top revert, right at posX + 12, bottom
+    // at posY), so the leader can reach the edge but never cross it.
+    if (targetX < 1)
+        targetX = 1;
+    if (targetY < 14)
+        targetY = 14;
+    if (mMapLoaded) {
+        const int32 maxX = mMapLoaded->getWidthPixels() - 13;
+        const int32 maxY = mMapLoaded->getHeightPixels() - 1;
+        if (targetX > maxX)
+            targetX = maxX;
+        if (targetY > maxY)
+            targetY = maxY;
+    }
 
     // Force a rebuild instead of appending to the click queue, and clear the
     // remembered last target so it is not inserted as an intermediate
@@ -284,7 +297,9 @@ void cFodder::Squad_Direct_Target_Set(int16 pDirX, int16 pDirY) {
     // same as a click order does in Mouse_Inputs_Check.
     mSquad_Join_TargetSquad[mSquad_Selected] = -1;
 
-    Squad_Walk_Target_Set(targetX, targetY, mSquad_Selected, mSquad_Leader->mPosX);
+    Squad_Walk_Target_Set(static_cast<int16>(targetX),
+                          static_cast<int16>(targetY),
+                          mSquad_Selected, mSquad_Leader->mPosX);
 }
 
 // Direct-mode interact (E): exit the current vehicle, or walk to the

@@ -1793,19 +1793,29 @@ void cFodder::Vehicle_Direct_Target_Set(int16 pDirX, int16 pDirY) {
     constexpr int16 lookaheadDiagonal = 40; // 56 / sqrt(2), rounded
     const int16 step = (pDirX && pDirY) ? lookaheadDiagonal : lookahead;
 
-    int16 targetX = vehicle->mPosX + pDirX * step;
-    int16 targetY = vehicle->mPosY + pDirY * step;
+    int32 targetX = vehicle->mPosX + pDirX * step;
+    int32 targetY = vehicle->mPosY + pDirY * step;
     if (targetX < 0)
         targetX = 0;
     if (targetY < 0x14)
         targetY = 0x14;
+    // Same map-edge clamp as on-foot direct movement: the rolling target
+    // is not bounded by the camera like a classic hold-and-point target.
+    if (mMapLoaded) {
+        const int32 maxX = mMapLoaded->getWidthPixels() - 16;
+        const int32 maxY = mMapLoaded->getHeightPixels() - 1;
+        if (targetX > maxX)
+            targetX = maxX;
+        if (targetY > maxY)
+            targetY = maxY;
+    }
 
-    vehicle->mTargetX = targetX;
-    vehicle->mTargetY = targetY;
+    vehicle->mTargetX = static_cast<int16>(targetX);
+    vehicle->mTargetY = static_cast<int16>(targetY);
 
     // Camera lead in the drive direction, as classic hold-and-point does.
-    mCamera_PanTargetX = targetX;
-    mCamera_PanTargetY = targetY;
+    mCamera_PanTargetX = static_cast<int16>(targetX);
+    mCamera_PanTargetY = static_cast<int16>(targetY);
 }
 
 static bool Vehicle_CanFirePlayerWeapon(const sSprite* pVehicle) {
