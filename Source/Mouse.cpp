@@ -37,6 +37,10 @@ void cFodder::Mouse_Setup() {
     mDirectMoveSquad = -1;
     mDirectMoveLeader = 0;
     mDirectInteractQueued = false;
+    mDirectControlTestStage = 0;
+    mDirectControlTestTicks = 0;
+    mDirectControlTestLeader = 0;
+    mDirectControlTestNewLeader = 0;
 
     mMouseMotion.ClearRelative();
     mMouse_EventLastButtonsPressed = 0;
@@ -418,9 +422,128 @@ void cFodder::Mouse_UpdateCursor() {
 // in a vehicle, while the mouse keeps aiming and firing exactly as before.
 // E interacts (enter/exit vehicle, join squad). Runs on the input
 // interrupt, before Mouse_Inputs_Check, so movement continues while fire
-// is held. Gated off for network and demo record/playback: neither format
-// carries a move vector yet, so direct movement would desync them.
+// is held. Only active in the keyboard+mouse control scheme (options
+// menu, Input page). Gated off for network and demo record/playback:
+// neither format carries a move vector yet, so direct movement would
+// desync them.
+
+// Standalone direct-control test fixture (--direct-control-test, combine
+// with --headless for a console-only run). Recreates the leader-killed
+// case deterministically, without manual play:
+//   1. Hold a move key (toward the map centre) until the leader is
+//      clearly direct-moving.
+//   2. Kill the leader the same way a bullet hit does, key still held.
+//   3. Check a new leader takes over and keeps direct-moving under the
+//      still-held key, with the rolling target reissued for him.
+// Prints PASS/FAIL lines and exits 0/1. Runs on the input interrupt,
+// called at the top of DirectMove_Handle so injected keys count the
+// same tick. Inert unless the fixture flag is set.
+void cFodder::DirectControlTest_Tick() {
+    if (!mStartParams->mDirectControlTest)
+        return;
+
+    auto fail = [this](const char* pReason) {
+        std::printf("DIRECT-CONTROL-TEST FAIL: %s (stage %d, tick %d)\n",
+                    pReason, mDirectControlTestStage, mDirectControlTestTicks);
+        std::fflush(stdout);
+        Exit(1);
+    };
+
+    ++mDirectControlTestTicks;
+    if (mDirectControlTestTicks > 7200)
+        fail("timed out");
+
+    const bool leaderValid =
+        mSquad_Leader != INVALID_SPRITE_PTR && mSquad_Leader != 0;
+
+    switch (mDirectControlTestStage) {
+    case 0: {
+        // Wait for the phase and a squad with a follower to promote.
+        if (!mPhase_In_Progress || mPhase_Paused || !leaderValid ||
+            mSquad_Selected < 0 || mSquads_TroopCount[mSquad_Selected] < 2)
+            return;
+        mDirectControlTestLeader = mSquad_Leader;
+        mDirectControlTestStartY = mSquad_Leader->mPosY;
+        // Move toward the map centre so there is room to travel.
+        mDirectControlTestDirY =
+            (mMapLoaded && mSquad_Leader->mPosY > mMapLoaded->getHeightPixels() / 2)
+                ? -1 : 1;
+        mDirectMoveKeysHeld = mDirectControlTestDirY < 0 ? eDirectKey_W : eDirectKey_S;
+        std::printf("DIRECT-CONTROL-TEST: holding %s, leader at (%d,%d)\n",
+                    mDirectControlTestDirY < 0 ? "W" : "S",
+                    mSquad_Leader->mPosX, mSquad_Leader->mPosY);
+        std::fflush(stdout);
+        mDirectControlTestStage = 1;
+        mDirectControlTestTicks = 0;
+        return;
+    }
+    case 1: {
+        if (!leaderValid || mSquad_Leader != mDirectControlTestLeader)
+            fail("leader changed before the kill");
+        const int moved = (mSquad_Leader->mPosY - mDirectControlTestStartY) *
+                          mDirectControlTestDirY;
+        if (mDirectControlTestTicks < 90 || moved < 16)
+            return;
+        if (!mDirectMoveActive)
+            fail("direct movement not active while key held");
+        std::printf("DIRECT-CONTROL-TEST: leader direct-moved %dpx, killing him (key still held)\n",
+                    moved);
+        std::fflush(stdout);
+        // Same state a bullet hit sets (Squad.cpp hit path).
+        mSquad_Leader->mAnimState = eSprite_Anim_Hit;
+        mSquad_Leader->field_64 = -1;
+        mDirectControlTestStage = 2;
+        mDirectControlTestTicks = 0;
+        return;
+    }
+    case 2: {
+        if (!leaderValid || mSquad_Leader == mDirectControlTestLeader) {
+            if (mDirectControlTestTicks > 1200)
+                fail("no new leader promoted after the kill");
+            return;
+        }
+        mDirectControlTestNewLeader = mSquad_Leader;
+        mDirectControlTestNewLeaderY = mSquad_Leader->mPosY;
+        std::printf("DIRECT-CONTROL-TEST: new leader promoted at (%d,%d) after %d ticks\n",
+                    mSquad_Leader->mPosX, mSquad_Leader->mPosY,
+                    mDirectControlTestTicks);
+        std::fflush(stdout);
+        mDirectControlTestStage = 3;
+        mDirectControlTestTicks = 0;
+        return;
+    }
+    case 3: {
+        if (!leaderValid || mSquad_Leader != mDirectControlTestNewLeader)
+            fail("new leader changed again during the check");
+        if (mDirectControlTestTicks < 90)
+            return;
+        const int moved = (mSquad_Leader->mPosY - mDirectControlTestNewLeaderY) *
+                          mDirectControlTestDirY;
+        if (!mDirectMoveActive)
+            fail("direct movement stopped after leader death");
+        if (mDirectMoveLeader != mDirectControlTestNewLeader)
+            fail("rolling target not reissued for the new leader");
+        if (moved < 8)
+            fail("new leader did not keep moving under the held key");
+        const int targetAhead = (mSquad_WalkTargetY - mSquad_Leader->mPosY) *
+                                mDirectControlTestDirY;
+        if (targetAhead <= 0)
+            fail("walk target is not ahead of the new leader");
+        std::printf("DIRECT-CONTROL-TEST PASS: new leader kept direct-moving %dpx, "
+                    "target %dpx ahead, key never released\n", moved, targetAhead);
+        std::fflush(stdout);
+        mDirectMoveKeysHeld = 0;
+        Exit(0);
+        return;
+    }
+    default:
+        fail("unknown stage");
+    }
+}
+
 void cFodder::DirectMove_Handle() {
+    DirectControlTest_Tick();
+
     const int8 dirX = static_cast<int8>(
         ((mDirectMoveKeysHeld & (eDirectKey_D | eDirectKey_Right)) ? 1 : 0) -
         ((mDirectMoveKeysHeld & (eDirectKey_A | eDirectKey_Left)) ? 1 : 0));
@@ -432,6 +555,7 @@ void cFodder::DirectMove_Handle() {
         mDirectMoveSuppressed = false;
 
     const bool eligible =
+        mStartParams->mControlScheme == eControlScheme_KeyboardMouse &&
         mPhase_In_Progress && !mPhase_Paused && !mPhase_ShowMapOverview &&
         !mSettingsOverlayActive &&
         mSquad_Selected >= 0 && mSquad_Selected < NETWORK_MAX_SQUADS &&

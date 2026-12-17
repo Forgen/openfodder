@@ -296,6 +296,18 @@ public:
     sSprite*        mDirectMoveLeader = 0;
     bool            mDirectInteractQueued = false;
 
+    // Standalone direct-control test fixture (--direct-control-test):
+    // holds a move key, kills the squad leader mid-move, and checks the
+    // new leader keeps direct-moving. Stage/tick state only; the fixture
+    // itself is DirectControlTest_Tick() in Mouse.cpp.
+    int16           mDirectControlTestStage = 0;
+    int32           mDirectControlTestTicks = 0;
+    sSprite*        mDirectControlTestLeader = 0;
+    sSprite*        mDirectControlTestNewLeader = 0;
+    int16           mDirectControlTestStartY = 0;
+    int16           mDirectControlTestNewLeaderY = 0;
+    int8            mDirectControlTestDirY = 0;
+
     tSharedBuffer   mMap;
 	std::shared_ptr<cMapData> mMapLoaded;
 
@@ -1566,6 +1578,7 @@ public:
     virtual void    Mouse_ReadInputs();
     void            Mouse_Inputs_Check();
     void            DirectMove_Handle();
+    void            DirectControlTest_Tick();
     void            Mouse_Setup();
 
     void            eventProcess(const cEvent& pEvent);
