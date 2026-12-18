@@ -443,8 +443,21 @@ void cFodder::DirectControlTest_Tick() {
         return;
 
     auto fail = [this](const char* pReason) {
-        std::printf("DIRECT-CONTROL-TEST FAIL: %s (stage %d, tick %d)\n",
-                    pReason, mDirectControlTestStage, mDirectControlTestTicks);
+        const bool valid =
+            mSquad_Leader != INVALID_SPRITE_PTR && mSquad_Leader != 0;
+        std::printf("DIRECT-CONTROL-TEST FAIL: %s (stage %d, tick %d) "
+                    "leader=%s (%d,%d) type=%d anim=%d inVehicle=%d "
+                    "selected=%d active=%d suppressed=%d target=(%d,%d)\n",
+                    pReason, mDirectControlTestStage, mDirectControlTestTicks,
+                    valid ? "valid" : "invalid",
+                    valid ? mSquad_Leader->mPosX : 0,
+                    valid ? mSquad_Leader->mPosY : 0,
+                    valid ? (int)mSquad_Leader->mSpriteType : -1,
+                    valid ? (int)mSquad_Leader->mAnimState : -1,
+                    valid ? (int)mSquad_Leader->mInVehicle : 0,
+                    mSquad_Selected, (int)mDirectMoveActive,
+                    (int)mDirectMoveSuppressed,
+                    mSquad_WalkTargetX, mSquad_WalkTargetY);
         std::fflush(stdout);
         Exit(1);
     };
@@ -566,6 +579,30 @@ void cFodder::DirectMove_Handle() {
         mDirectMoveActive = false;
         mDirectInteractQueued = false;
         return;
+    }
+
+    // Promote a new leader ourselves when the current one is dead or
+    // dying. The engine normally does this in Sprite_Handle_Player_Rank,
+    // but that handler bails out while mSquad_Walk_Target_Steps is
+    // nonzero -- and the rolling direct target resets that counter to 8
+    // every reissue, so it never reaches zero while a key is held. Left
+    // alone, mSquad_Leader keeps pointing at the corpse until the sprite
+    // slot is destroyed and reused for something else entirely, and the
+    // squad and camera then chase whatever inherited the slot.
+    // Conditions mirror Sprite_Handle_Player_Rank.
+    if (!mSquad_CurrentVehicle &&
+        (mSquad_Leader->mSpriteType != eSprite_Player ||
+        mSquad_Leader->mIsSinking ||
+        (mSquad_Leader->mAnimState &&
+         mSquad_Leader->mAnimState < eSprite_Anim_Slide1))) {
+        sSprite* leader = 0;
+        Squad_UpdateLeader(leader);
+        if (mSquad_Selected < 0 ||
+            mSquad_Leader == INVALID_SPRITE_PTR || mSquad_Leader == 0) {
+            mDirectMoveActive = false;
+            mDirectInteractQueued = false;
+            return;
+        }
     }
 
     // A left click issues a classic order (move, sidebar, vehicle); it wins
